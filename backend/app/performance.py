@@ -263,7 +263,134 @@ def build_regression_error_records(
     )
 
     return records[:max_records]
+def build_regression_error_analysis(
+    y_true: pd.Series,
+    predictions: np.ndarray,
+    original_indices: list[Any],
+    limit: int = 8,
+) -> dict[str, Any]:
+    """
+    Build extended regression error analytics from the
+    complete held-out test predictions.
+    """
 
+    records = build_regression_error_records(
+        y_true,
+        predictions,
+        original_indices,
+        max_records=len(y_true),
+    )
+
+    if not records:
+        return {
+            "total_records": 0,
+            "mape": None,
+            "best_predictions": [],
+            "worst_predictions": [],
+            "error_distribution": [],
+            "outlier_threshold": None,
+            "outlier_count": 0,
+            "outliers": [],
+        }
+
+    # Best and worst predictions
+    best_predictions = sorted(
+        records,
+        key=lambda item: item["absolute_error"],
+    )[:limit]
+
+    worst_predictions = records[:limit]
+
+    # Absolute errors across the complete test set
+    absolute_errors = np.array(
+        [item["absolute_error"] for item in records],
+        dtype=float,
+    )
+
+    # MAPE: exclude actual values equal to zero
+    actual_values = np.asarray(
+        y_true,
+        dtype=float,
+    )
+    prediction_values = np.asarray(
+        predictions,
+        dtype=float,
+    )
+
+    non_zero_mask = actual_values != 0
+
+    percentage_errors = (
+        np.abs(
+            (
+                prediction_values[non_zero_mask]
+                - actual_values[non_zero_mask]
+            )
+            / actual_values[non_zero_mask]
+        )
+        * 100
+    )
+
+    mape = (
+        safe_float(np.mean(percentage_errors))
+        if len(percentage_errors) > 0
+        else None
+    )
+
+    # Error distribution
+    if len(absolute_errors) == 1 or np.all(
+        absolute_errors == absolute_errors[0]
+    ):
+        error_distribution = [
+            {
+                "bin_start": safe_float(
+                    absolute_errors[0]
+                ),
+                "bin_end": safe_float(
+                    absolute_errors[0]
+                ),
+                "count": int(len(absolute_errors)),
+            }
+        ]
+    else:
+        counts, edges = np.histogram(
+            absolute_errors,
+            bins=min(10, len(absolute_errors)),
+        )
+
+        error_distribution = [
+            {
+                "bin_start": safe_float(edges[index]),
+                "bin_end": safe_float(edges[index + 1]),
+                "count": int(count),
+            }
+            for index, count in enumerate(counts)
+        ]
+
+    # High-error outliers using the 1.5 × IQR rule
+    q1 = float(np.percentile(absolute_errors, 25))
+    q3 = float(np.percentile(absolute_errors, 75))
+    iqr = q3 - q1
+
+    outlier_threshold = q3 + (1.5 * iqr)
+
+    outliers = [
+        item
+        for item in records
+        if item["absolute_error"] > outlier_threshold
+    ]
+
+    return {
+        "total_records": len(records),
+        "mape": mape,
+        "best_predictions": best_predictions,
+        "worst_predictions": worst_predictions,
+        "error_distribution": error_distribution,
+        "outlier_threshold": safe_float(
+            outlier_threshold
+        ),
+        "outlier_count": len(outliers),
+        "outliers": outliers[:limit],
+    }
 
 def build_classification_records(
     y_true: pd.Series,
@@ -842,7 +969,7 @@ def get_model_performance(
         original_indices = list(
             X_test.index
         )
-
+        error_analysis = None
         if problem_type == "regression":
             error_records = (
                 build_regression_error_records(
@@ -850,6 +977,12 @@ def get_model_performance(
                     predictions,
                     original_indices,
                 )
+            )
+
+            error_analysis = build_regression_error_analysis(
+                y_test,
+                predictions,
+                original_indices,
             )
 
             actual_predicted = (
@@ -1048,6 +1181,7 @@ def get_model_performance(
                 "error_records": (
                     error_records
                 ),
+                "error_analysis": error_analysis,
                 "residual_summary": (
                     residual_summary
                 ),

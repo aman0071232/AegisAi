@@ -2,7 +2,7 @@ from pathlib import Path
 import json
 from uuid import uuid4
 
-from fastapi import APIRouter, UploadFile, File, HTTPException
+from fastapi import APIRouter, UploadFile, File, HTTPException, Depends
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 import numpy as np
@@ -10,7 +10,8 @@ import pandas as pd
 from statsmodels.tsa.holtwinters import ExponentialSmoothing, Holt
 
 from app.database import SessionLocal
-from app.models import Dataset, ModelRun
+from app.models import Dataset, ModelRun, User
+from app.auth import get_current_user
 from app.profiler import profile_dataset, load_dataset
 from app.quality import analyze_data_quality
 from app.eda import analyze_eda
@@ -667,7 +668,7 @@ def generate_local_analyst_answer(
 
 
 @router.post("/upload")
-async def upload_dataset(file: UploadFile = File(...)):
+async def upload_dataset(file: UploadFile = File(...), current_user: User = Depends(get_current_user)):
 
     allowed_extensions = {
         ".csv",
@@ -684,7 +685,8 @@ async def upload_dataset(file: UploadFile = File(...)):
             detail="Only CSV and Excel files are supported."
         )
 
-    file_path = UPLOAD_DIR / file.filename
+    stored_filename = f"{uuid4().hex}{extension}"
+    file_path = UPLOAD_DIR / stored_filename
 
     content = await file.read()
 
@@ -698,7 +700,8 @@ async def upload_dataset(file: UploadFile = File(...)):
         dataset = Dataset(
             name=Path(file.filename).stem,
             file_name=file.filename,
-            file_path=str(file_path)
+            file_path=str(file_path),
+            user_id=current_user.id,
         )
 
         db.add(dataset)
@@ -717,14 +720,15 @@ async def upload_dataset(file: UploadFile = File(...)):
 
 
 @router.get("/{dataset_id}/profile")
-def get_dataset_profile(dataset_id: int):
+def get_dataset_profile(dataset_id: int, current_user: User = Depends(get_current_user)):
 
     db = SessionLocal()
 
     try:
 
         dataset = db.query(Dataset).filter(
-            Dataset.id == dataset_id
+            Dataset.id == dataset_id,
+            Dataset.user_id == current_user.id
         ).first()
 
         if not dataset:
@@ -743,14 +747,15 @@ def get_dataset_profile(dataset_id: int):
 
 
 @router.get("/{dataset_id}/quality")
-def get_dataset_quality(dataset_id: int):
+def get_dataset_quality(dataset_id: int, current_user: User = Depends(get_current_user)):
 
     db = SessionLocal()
 
     try:
 
         dataset = db.query(Dataset).filter(
-            Dataset.id == dataset_id
+            Dataset.id == dataset_id,
+            Dataset.user_id == current_user.id
         ).first()
 
         if not dataset:
@@ -771,14 +776,15 @@ def get_dataset_quality(dataset_id: int):
 
 
 @router.get("/{dataset_id}/eda")
-def get_dataset_eda(dataset_id: int):
+def get_dataset_eda(dataset_id: int, current_user: User = Depends(get_current_user)):
 
     db = SessionLocal()
 
     try:
 
         dataset = db.query(Dataset).filter(
-            Dataset.id == dataset_id
+            Dataset.id == dataset_id,
+            Dataset.user_id == current_user.id
         ).first()
 
         if not dataset:
@@ -797,14 +803,15 @@ def get_dataset_eda(dataset_id: int):
 
 
 @router.get("/{dataset_id}/anomalies")
-def get_dataset_anomalies(dataset_id: int):
+def get_dataset_anomalies(dataset_id: int, current_user: User = Depends(get_current_user)):
 
     db = SessionLocal()
 
     try:
 
         dataset = db.query(Dataset).filter(
-            Dataset.id == dataset_id
+            Dataset.id == dataset_id,
+            Dataset.user_id == current_user.id
         ).first()
 
         if not dataset:
@@ -827,13 +834,15 @@ def get_anomaly_investigation(
     dataset_id: int,
     limit: int = 50,
     top_drivers: int = 5,
+    current_user: User = Depends(get_current_user),
 ):
     """Return detailed, verified anomaly investigation evidence."""
     db = SessionLocal()
 
     try:
         dataset = db.query(Dataset).filter(
-            Dataset.id == dataset_id
+            Dataset.id == dataset_id,
+            Dataset.user_id == current_user.id
         ).first()
 
         if not dataset:
@@ -866,13 +875,14 @@ def get_anomaly_investigation(
 
 
 @router.get("/{dataset_id}/intelligence")
-def get_cross_module_intelligence(dataset_id: int):
+def get_cross_module_intelligence(dataset_id: int, current_user: User = Depends(get_current_user)):
     """Return a grounded cross-module intelligence snapshot."""
     db = SessionLocal()
 
     try:
         dataset = db.query(Dataset).filter(
-            Dataset.id == dataset_id
+            Dataset.id == dataset_id,
+            Dataset.user_id == current_user.id
         ).first()
 
         if not dataset:
@@ -1032,14 +1042,15 @@ def get_cross_module_intelligence(dataset_id: int):
 
 
 @router.get("/{dataset_id}/insights")
-def get_dataset_insights(dataset_id: int):
+def get_dataset_insights(dataset_id: int, current_user: User = Depends(get_current_user)):
 
     db = SessionLocal()
 
     try:
 
         dataset = db.query(Dataset).filter(
-            Dataset.id == dataset_id
+            Dataset.id == dataset_id,
+            Dataset.user_id == current_user.id
         ).first()
 
         if not dataset:
@@ -1117,7 +1128,8 @@ def get_dataset_insights(dataset_id: int):
 @router.post("/{dataset_id}/ask")
 def ask_dataset_question(
     dataset_id: int,
-    request: AnalystRequest
+    request: AnalystRequest,
+    current_user: User = Depends(get_current_user),
 ):
 
     db = SessionLocal()
@@ -1125,7 +1137,8 @@ def ask_dataset_question(
     try:
 
         dataset = db.query(Dataset).filter(
-            Dataset.id == dataset_id
+            Dataset.id == dataset_id,
+            Dataset.user_id == current_user.id
         ).first()
 
         if not dataset:
@@ -1200,14 +1213,15 @@ def ask_dataset_question(
 
 
 @router.get("/{dataset_id}/analytics/summary")
-def get_dataset_summary(dataset_id: int):
+def get_dataset_summary(dataset_id: int, current_user: User = Depends(get_current_user)):
 
     db = SessionLocal()
 
     try:
 
         dataset = db.query(Dataset).filter(
-            Dataset.id == dataset_id
+            Dataset.id == dataset_id,
+            Dataset.user_id == current_user.id
         ).first()
 
         if not dataset:
@@ -1228,7 +1242,8 @@ def get_dataset_summary(dataset_id: int):
 @router.get("/{dataset_id}/analytics/column/{column_name}")
 def get_column_analysis(
     dataset_id: int,
-    column_name: str
+    column_name: str,
+    current_user: User = Depends(get_current_user),
 ):
 
     db = SessionLocal()
@@ -1236,7 +1251,8 @@ def get_column_analysis(
     try:
 
         dataset = db.query(Dataset).filter(
-            Dataset.id == dataset_id
+            Dataset.id == dataset_id,
+            Dataset.user_id == current_user.id
         ).first()
 
         if not dataset:
@@ -1271,7 +1287,8 @@ def get_column_analysis(
 @router.post("/{dataset_id}/analytics/correlation")
 def get_correlation(
     dataset_id: int,
-    request: CorrelationRequest
+    request: CorrelationRequest,
+    current_user: User = Depends(get_current_user),
 ):
 
     db = SessionLocal()
@@ -1279,7 +1296,8 @@ def get_correlation(
     try:
 
         dataset = db.query(Dataset).filter(
-            Dataset.id == dataset_id
+            Dataset.id == dataset_id,
+            Dataset.user_id == current_user.id
         ).first()
 
         if not dataset:
@@ -1317,12 +1335,14 @@ def get_correlation(
 def preview_dataset_cleaning(
     dataset_id: int,
     request: CleaningRequest,
+    current_user: User = Depends(get_current_user),
 ):
     db = SessionLocal()
 
     try:
         dataset = db.query(Dataset).filter(
-            Dataset.id == dataset_id
+            Dataset.id == dataset_id,
+            Dataset.user_id == current_user.id
         ).first()
 
         if not dataset:
@@ -1357,12 +1377,14 @@ def preview_dataset_cleaning(
 def apply_dataset_cleaning(
     dataset_id: int,
     request: CleaningRequest,
+    current_user: User = Depends(get_current_user),
 ):
     db = SessionLocal()
 
     try:
         dataset = db.query(Dataset).filter(
-            Dataset.id == dataset_id
+            Dataset.id == dataset_id,
+            Dataset.user_id == current_user.id
         ).first()
 
         if not dataset:
@@ -1398,6 +1420,7 @@ def apply_dataset_cleaning(
                 name=f"{dataset.name}_cleaned",
                 file_name=output_path.name,
                 file_path=str(output_path),
+                user_id=current_user.id,
             )
 
             db.add(cleaned_dataset)
@@ -1437,12 +1460,14 @@ def apply_dataset_cleaning(
 def download_cleaned_dataset(
     dataset_id: int,
     file: str,
+    current_user: User = Depends(get_current_user),
 ):
     db = SessionLocal()
 
     try:
         dataset = db.query(Dataset).filter(
-            Dataset.id == dataset_id
+            Dataset.id == dataset_id,
+            Dataset.user_id == current_user.id
         ).first()
 
         if not dataset:
@@ -1488,13 +1513,14 @@ def download_cleaned_dataset(
 
 
 @router.get("/{dataset_id}/report")
-def get_dataset_report(dataset_id: int):
+def get_dataset_report(dataset_id: int, current_user: User = Depends(get_current_user)):
     """Generate a grounded AegisAI data-intelligence report."""
     db = SessionLocal()
 
     try:
         dataset = db.query(Dataset).filter(
-            Dataset.id == dataset_id
+            Dataset.id == dataset_id,
+            Dataset.user_id == current_user.id
         ).first()
 
         if not dataset:
@@ -1520,13 +1546,14 @@ def get_dataset_report(dataset_id: int):
 
 
 @router.get("/{dataset_id}/report/download")
-def download_dataset_report(dataset_id: int):
+def download_dataset_report(dataset_id: int, current_user: User = Depends(get_current_user)):
     """Download the most recently generated PDF report for a dataset."""
     db = SessionLocal()
 
     try:
         dataset = db.query(Dataset).filter(
-            Dataset.id == dataset_id
+            Dataset.id == dataset_id,
+            Dataset.user_id == current_user.id
         ).first()
 
         if not dataset:
@@ -1568,7 +1595,8 @@ def download_dataset_report(dataset_id: int):
 @router.post("/{dataset_id}/agent")
 def run_agent(
     dataset_id: int,
-    request: AgentRequest
+    request: AgentRequest,
+    current_user: User = Depends(get_current_user),
 ):
 
     db = SessionLocal()
@@ -1576,7 +1604,8 @@ def run_agent(
     try:
 
         dataset = db.query(Dataset).filter(
-            Dataset.id == dataset_id
+            Dataset.id == dataset_id,
+            Dataset.user_id == current_user.id
         ).first()
 
         if not dataset:
@@ -1874,13 +1903,14 @@ def _forecast_validation(
 
 
 @router.get("/{dataset_id}/forecast/info")
-def get_forecast_info(dataset_id: int):
+def get_forecast_info(dataset_id: int, current_user: User = Depends(get_current_user)):
     db = SessionLocal()
 
     try:
         dataset = (
             db.query(Dataset)
-            .filter(Dataset.id == dataset_id)
+            .filter(Dataset.id == dataset_id,
+            Dataset.user_id == current_user.id)
             .first()
         )
 
@@ -1979,13 +2009,15 @@ def get_forecast_info(dataset_id: int):
 def forecast_dataset(
     dataset_id: int,
     request: ForecastRequest,
+    current_user: User = Depends(get_current_user),
 ):
     db = SessionLocal()
 
     try:
         dataset = (
             db.query(Dataset)
-            .filter(Dataset.id == dataset_id)
+            .filter(Dataset.id == dataset_id,
+            Dataset.user_id == current_user.id)
             .first()
         )
 

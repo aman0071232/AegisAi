@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import styles from "./intelligence.module.css";
+import { getAuthHeaders } from "@/lib/auth";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
 
@@ -76,7 +77,7 @@ export default function IntelligencePage() {
         setError("");
         const response = await fetch(
           `${API_BASE}/datasets/${datasetId}/intelligence`,
-          { cache: "no-store" },
+          { cache: "no-store", headers: getAuthHeaders() },
         );
         const payload = await response.json();
         if (!response.ok)

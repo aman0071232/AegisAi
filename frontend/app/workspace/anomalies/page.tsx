@@ -14,6 +14,7 @@ import {
   Target,
 } from "lucide-react";
 import styles from "./anomalies.module.css";
+import { getAuthHeaders } from "@/lib/auth";
 
 const API_BASE =
   process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
@@ -110,7 +111,10 @@ export default function AnomalyInvestigationPage() {
 
         const response = await fetch(
           `${API_BASE}/datasets/${id}/anomalies/investigation?limit=50&top_drivers=5`,
-          { cache: "no-store" }
+          {
+            cache: "no-store",
+            headers: getAuthHeaders(),
+          }
         );
 
         const payload = await response.json();

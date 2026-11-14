@@ -97,3 +97,24 @@ yarn-error.log*
 *.tmp
 *.temp
 *.bak
+
+# Python testing and cache
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Next.js deployment
+.vercel/
+
+# Environment files
+!.env.example
+
+# Secret and certificate files
+*.pem
+*.key
+*.crt
+
+# Runtime uploads
+uploads/

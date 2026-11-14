@@ -1,5 +1,7 @@
 "use client";
-
+import { useEffect } from "react";
+import Link from "next/link";
+import { getCurrentUser, logout } from "@/lib/auth";
 import { ChangeEvent, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
@@ -77,6 +79,17 @@ const capabilities = [
 
 export default function Home() {
   const router = useRouter();
+  const [userName, setUserName] = useState("");
+
+useEffect(() => {
+  getCurrentUser()
+    .then((user) => {
+      setUserName(user.name);
+    })
+    .catch(() => {
+      setUserName("");
+    });
+}, []);
 
   const [file, setFile] =
     useState<File | null>(null);
@@ -201,9 +214,36 @@ export default function Home() {
         </div>
 
         <div className="nav-right">
-          <span className="live-dot" />
-          System online
-        </div>
+  {userName ? (
+    <>
+      <span className="live-dot" />
+
+      <span className="nav-user-name">
+        {userName}
+      </span>
+
+      <button
+        className="nav-auth-button"
+        onClick={() => {
+          logout();
+          window.location.replace("/");
+        }}
+      >
+        Logout
+      </button>
+    </>
+  ) : (
+    <>
+      <Link href="/login" className="nav-login">
+        Login
+      </Link>
+
+      <Link href="/register" className="nav-auth-button">
+        Create account
+      </Link>
+    </>
+  )}
+</div>
 
       </nav>
 

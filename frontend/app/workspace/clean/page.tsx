@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import styles from "./clean.module.css";
+import { getAuthHeaders } from "@/lib/auth";
 
 const API_BASE =
   process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
@@ -91,6 +92,7 @@ export default function CleanPage() {
   const [applyLoading, setApplyLoading] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
+  const [cleanedDownloadUrl, setCleanedDownloadUrl] = useState<string | null>(null);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -106,8 +108,12 @@ export default function CleanPage() {
 
       try {
         const [profileResponse, qualityResponse] = await Promise.all([
-          fetch(`${API_BASE}/datasets/${datasetId}/profile`),
-          fetch(`${API_BASE}/datasets/${datasetId}/quality`),
+          fetch(`${API_BASE}/datasets/${datasetId}/profile`, {
+            headers: getAuthHeaders(),
+          }),
+          fetch(`${API_BASE}/datasets/${datasetId}/quality`, {
+            headers: getAuthHeaders(),
+          }),
         ]);
 
         const profile = await profileResponse.json();
@@ -202,6 +208,7 @@ export default function CleanPage() {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
+            ...getAuthHeaders(),
           },
           body: JSON.stringify({
             missing_values: missingStrategiesByColumn,
@@ -233,6 +240,46 @@ export default function CleanPage() {
     }
   }
 
+  async function downloadCleanedFile(downloadPath: string, fallbackName: string) {
+    const fileUrl = downloadPath.startsWith("http")
+      ? downloadPath
+      : `${API_BASE}${downloadPath.startsWith("/") ? "" : "/"}${downloadPath}`;
+
+    const response = await fetch(fileUrl, {
+      method: "GET",
+      headers: getAuthHeaders(),
+      cache: "no-store",
+    });
+
+    if (!response.ok) {
+      let message = `Download failed (${response.status}).`;
+      try {
+        const errorData = await response.json();
+        message = errorData?.detail || message;
+      } catch {
+        // The server may return a non-JSON error response.
+      }
+      throw new Error(message);
+    }
+
+    const blob = await response.blob();
+    const disposition = response.headers.get("content-disposition");
+    const encodedName = disposition?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+    const plainName = disposition?.match(/filename="?([^";]+)"?/i)?.[1];
+    const fileName = encodedName
+      ? decodeURIComponent(encodedName)
+      : plainName || fallbackName;
+
+    const objectUrl = window.URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = objectUrl;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => window.URL.revokeObjectURL(objectUrl), 1000);
+  }
+
   async function applyCleaning() {
     if (!datasetId) return;
 
@@ -247,6 +294,7 @@ export default function CleanPage() {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
+            ...getAuthHeaders(),
           },
           body: JSON.stringify({
             missing_values: missingStrategiesByColumn,
@@ -279,11 +327,13 @@ export default function CleanPage() {
       );
 
       if (data.download_url) {
-        window.open(
-          `${API_BASE}${data.download_url}`,
-          "_blank",
-          "noopener,noreferrer"
+        setCleanedDownloadUrl(data.download_url);
+        await downloadCleanedFile(
+          data.download_url,
+          data.file_name || `AegisAI_Cleaned_${datasetId}.xlsx`
         );
+      } else {
+        throw new Error("Cleaning completed, but the server did not return a download link.");
       }
     } catch (err) {
       setError(
@@ -711,11 +761,23 @@ export default function CleanPage() {
             <button
               type="button"
               className={styles.downloadHint}
-              onClick={() => {
-                if (datasetId) {
-                  window.open(
-                    `${API_BASE}/datasets/${datasetId}/clean/download?file=`,
-                    "_blank"
+              onClick={async () => {
+                if (!cleanedDownloadUrl) {
+                  setError("Apply the cleaning changes first to create a downloadable file.");
+                  return;
+                }
+
+                try {
+                  setError("");
+                  await downloadCleanedFile(
+                    cleanedDownloadUrl,
+                    `AegisAI_Cleaned_${datasetId}.xlsx`
+                  );
+                } catch (err) {
+                  setError(
+                    err instanceof Error
+                      ? err.message
+                      : "Unable to download the cleaned dataset."
                   );
                 }
               }}

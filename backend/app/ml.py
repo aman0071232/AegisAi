@@ -15,7 +15,7 @@ from app.ml_engine import (
     load_model,
     train_models,
 )
-from app.shap_engine import explain_dataframe
+from app.shap_engine import explain_dataframe, explain_model
 
 router = APIRouter(
     prefix="/datasets",
@@ -1266,6 +1266,89 @@ def predict_with_explanation(
             "model_features_used": expanded_features,
             "expected_model_columns": expected_columns,
             "explanation": explanation,
+        }
+
+    finally:
+        db.close()
+
+# --------------------------------------------------
+# Individual Dataset Row SHAP Explanation
+# --------------------------------------------------
+
+@router.get("/{dataset_id}/ml/shap")
+def explain_dataset_row(
+    dataset_id: int,
+    model_id: str,
+    row_index: int = 0,
+    top_n: int = 10,
+):
+    """Generate a SHAP explanation for one original dataset row."""
+    db = SessionLocal()
+
+    try:
+        dataset = get_dataset_or_404(db, dataset_id)
+
+        if row_index < 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Row index cannot be negative.",
+            )
+
+        if not model_id.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="model_id is required.",
+            )
+
+        # Ensure the selected model belongs to this dataset.
+        model_run = (
+            db.query(ModelRun)
+            .filter(
+                ModelRun.dataset_id == dataset_id,
+                ModelRun.model_id == model_id,
+            )
+            .first()
+        )
+
+        if model_run is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Trained model not found for this dataset.",
+            )
+
+        try:
+            explanation = explain_model(
+                file_path=dataset.file_path,
+                model_id=model_id,
+                row_index=row_index,
+                top_n=max(1, min(top_n, 50)),
+            )
+        except FileNotFoundError as error:
+            raise HTTPException(
+                status_code=404,
+                detail=str(error),
+            ) from error
+        except ValueError as error:
+            raise HTTPException(
+                status_code=400,
+                detail=str(error),
+            ) from error
+        except Exception as error:
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    "SHAP explanation failed. "
+                    f"Details: {str(error)}"
+                ),
+            ) from error
+
+        return {
+            "dataset_id": dataset_id,
+            "dataset_name": dataset.name,
+            "status": "completed",
+            "model_id": model_id,
+            "row_index": row_index,
+            **explanation,
         }
 
     finally:

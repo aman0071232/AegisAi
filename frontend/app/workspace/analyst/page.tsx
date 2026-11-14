@@ -19,6 +19,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { FormEvent, useEffect, useMemo, useState } from "react";
+import { getAuthHeaders } from "@/lib/auth";
 import styles from "./analyst.module.css";
 
 type MessageSource =
@@ -337,13 +338,14 @@ export default function AnalystPage() {
     setLoading(true);
 
     try {
+      const requestHeaders = new Headers(getAuthHeaders());
+      requestHeaders.set("Content-Type", "application/json");
+
       const response = await fetch(
         `${API_BASE}/datasets/${datasetId}/agent`,
         {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
+          headers: requestHeaders,
           body: JSON.stringify({
             question: trimmed,
             conversation_id: conversationId,

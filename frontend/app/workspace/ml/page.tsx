@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   ArrowLeft,
+  ArrowUpRight,
   BrainCircuit,
   CheckCircle2,
   ChevronDown,
@@ -17,6 +18,7 @@ import {
   TriangleAlert,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
+import { getAuthHeaders } from "@/lib/auth";
 import styles from "./ml.module.css";
 
 const API_BASE = "http://127.0.0.1:8000";
@@ -404,7 +406,8 @@ export default function MLModelLab() {
 
         const response =
           await fetch(
-            `${API_BASE}/datasets/${datasetId}/ml/info`
+            `${API_BASE}/datasets/${datasetId}/ml/info`,
+            { headers: getAuthHeaders() }
           );
 
         if (!response.ok) {
@@ -506,6 +509,7 @@ export default function MLModelLab() {
           {
             method: "POST",
             headers: {
+              ...getAuthHeaders(),
               "Content-Type":
                 "application/json",
             },
@@ -575,7 +579,8 @@ export default function MLModelLab() {
 
       const response =
         await fetch(
-          `${API_BASE}/datasets/${datasetId}/ml/shap?${params.toString()}`
+          `${API_BASE}/datasets/${datasetId}/ml/shap?${params.toString()}`,
+          { headers: getAuthHeaders() }
         );
 
       const data =
@@ -800,6 +805,7 @@ export default function MLModelLab() {
         {
           method: "POST",
           headers: {
+            ...getAuthHeaders(),
             "Content-Type":
               "application/json",
           },
@@ -842,6 +848,7 @@ export default function MLModelLab() {
       {
         method: "POST",
         headers: {
+          ...getAuthHeaders(),
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
@@ -1186,17 +1193,52 @@ export default function MLModelLab() {
           </div>
 
           <div
-            className={
-              styles.topStatus
-            }
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: "16px",
+            }}
           >
-            <span
-              className={
-                styles.statusDot
+            <button
+              type="button"
+              onClick={() =>
+                router.push(
+                  `/workspace/decision?id=${info.dataset_id}`
+                )
               }
-            />
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: "8px",
+                padding: "11px 16px",
+                border: "1px solid rgba(23, 59, 50, 0.14)",
+                borderRadius: "10px",
+                background: "#173b32",
+                color: "#f8f6f0",
+                fontSize: "12px",
+                fontWeight: 800,
+                cursor: "pointer",
+                whiteSpace: "nowrap",
+              }}
+            >
+              Open Decision Center
+              <ArrowUpRight size={16} />
+            </button>
 
-            ML Engine Ready
+            <div
+              className={
+                styles.topStatus
+              }
+            >
+              <span
+                className={
+                  styles.statusDot
+                }
+              />
+
+              ML Engine Ready
+            </div>
           </div>
         </header>
 

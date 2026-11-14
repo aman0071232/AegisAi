@@ -26,6 +26,7 @@ import {
 import { useEffect, useMemo, useState } from "react";
 
 import styles from "./explore.module.css";
+import { getAuthHeaders } from "@/lib/auth";
 
 type AnyObject = Record<string, any>;
 
@@ -138,10 +139,12 @@ export default function ExplorePage() {
           edaResponse,
         ] = await Promise.all([
           fetch(
-            `${API_BASE}/datasets/${datasetId}/analytics/summary`
+            `${API_BASE}/datasets/${datasetId}/analytics/summary`,
+            { headers: getAuthHeaders() }
           ),
           fetch(
-            `${API_BASE}/datasets/${datasetId}/eda`
+            `${API_BASE}/datasets/${datasetId}/eda`,
+            { headers: getAuthHeaders() }
           ),
         ]);
 

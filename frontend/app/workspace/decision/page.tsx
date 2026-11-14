@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import styles from "./decision.module.css";
+import { getAuthHeaders } from "@/lib/auth";
 
 const API_BASE =
   process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
@@ -192,8 +193,12 @@ export default function DecisionSimulatorPage() {
 
         const [infoResponse, historyResponse] =
           await Promise.all([
-            fetch(`${API_BASE}/datasets/${datasetId}/ml/info`),
-            fetch(`${API_BASE}/datasets/${datasetId}/ml/history`),
+            fetch(`${API_BASE}/datasets/${datasetId}/ml/info`, {
+              headers: getAuthHeaders(),
+            }),
+            fetch(`${API_BASE}/datasets/${datasetId}/ml/history`, {
+              headers: getAuthHeaders(),
+            }),
           ]);
 
         const infoData = await infoResponse.json();
@@ -297,6 +302,7 @@ export default function DecisionSimulatorPage() {
       {
         method: "POST",
         headers: {
+          ...getAuthHeaders(),
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
@@ -331,6 +337,7 @@ export default function DecisionSimulatorPage() {
       {
         method: "POST",
         headers: {
+          ...getAuthHeaders(),
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
@@ -369,6 +376,7 @@ export default function DecisionSimulatorPage() {
         {
           method: "POST",
           headers: {
+            ...getAuthHeaders(),
             "Content-Type": "application/json",
           },
           body: JSON.stringify({

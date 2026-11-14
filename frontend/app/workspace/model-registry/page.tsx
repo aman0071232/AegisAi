@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { getAuthHeaders } from "@/lib/auth";
 import styles from "./models.module.css";
 
 const API_BASE =
@@ -123,7 +124,7 @@ export default function ModelRegistryPage() {
       try {
         const response = await fetch(
           `${API_BASE}/datasets/${datasetId}/ml/history`,
-          { cache: "no-store" }
+          { headers: getAuthHeaders(), cache: "no-store" }
         );
 
         const data = await response.json();

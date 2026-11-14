@@ -18,6 +18,7 @@ import {
 import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import styles from "./governance.module.css";
+import { getAuthHeaders } from "@/lib/auth";
 
 const API_BASE =
   process.env.NEXT_PUBLIC_API_URL ||
@@ -230,7 +231,7 @@ export default function ModelGovernancePage() {
       try {
         const response = await fetch(
           `${API_BASE}/datasets/${datasetId}/ml/history`,
-          { cache: "no-store" }
+          { cache: "no-store", headers: getAuthHeaders() }
         );
 
         const data = await response.json();

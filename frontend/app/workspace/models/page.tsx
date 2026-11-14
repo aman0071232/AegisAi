@@ -12,6 +12,7 @@ import {
   WandSparkles,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { getAuthHeaders } from "@/lib/auth";
 import styles from "./models.module.css";
 const API_BASE =
   process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
@@ -105,8 +106,8 @@ export default function CleanPage() {
 
       try {
         const [profileResponse, qualityResponse] = await Promise.all([
-          fetch(`${API_BASE}/datasets/${datasetId}/profile`),
-          fetch(`${API_BASE}/datasets/${datasetId}/quality`),
+          fetch(`${API_BASE}/datasets/${datasetId}/profile`, { headers: getAuthHeaders() }),
+          fetch(`${API_BASE}/datasets/${datasetId}/quality`, { headers: getAuthHeaders() }),
         ]);
 
         const profile = await profileResponse.json();
@@ -200,6 +201,7 @@ export default function CleanPage() {
         {
           method: "POST",
           headers: {
+            ...getAuthHeaders(),
             "Content-Type": "application/json",
           },
           body: JSON.stringify({
@@ -245,6 +247,7 @@ export default function CleanPage() {
         {
           method: "POST",
           headers: {
+            ...getAuthHeaders(),
             "Content-Type": "application/json",
           },
           body: JSON.stringify({

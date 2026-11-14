@@ -20,6 +20,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import { getAuthHeaders } from "@/lib/auth";
 import styles from "./forecast.module.css";
 
 type ForecastInfo = {
@@ -123,7 +124,7 @@ export default function ForecastPage() {
 
         const response = await fetch(
           `${API_BASE}/datasets/${datasetId}/forecast/info`,
-          { cache: "no-store" }
+          { cache: "no-store", headers: getAuthHeaders() }
         );
 
         const data = await response.json();
@@ -213,7 +214,7 @@ export default function ForecastPage() {
         `${API_BASE}/datasets/${datasetId}/forecast`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
           body: JSON.stringify({
             date_column: dateColumn,
             target_column: targetColumn,

@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { getAuthHeaders } from "@/lib/auth";
 import styles from "./compare.module.css";
 
 const API_BASE =
@@ -133,7 +134,7 @@ export default function ModelComparePage() {
       try {
         const response = await fetch(
           `${API_BASE}/datasets/${datasetId}/ml/history`,
-          { cache: "no-store" }
+          { cache: "no-store", headers: getAuthHeaders() }
         );
 
         const data = await response.json();

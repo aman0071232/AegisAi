@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException
 from sklearn.model_selection import train_test_split
 
 from app.database import SessionLocal
-from app.models import Dataset, ModelRun
+from app.models import Dataset, ModelRun, MonitoringRun
 
 
 router = APIRouter(
@@ -911,6 +911,319 @@ def get_model_monitoring(
                     "live production inference traffic."
                 ),
             ],
+        }
+
+    finally:
+        db.close()
+
+
+# ============================================================
+# MONITORING HISTORY ENDPOINTS
+# ============================================================
+
+
+@router.post("/{dataset_id}/ml/monitoring/run")
+def create_model_monitoring_run(
+    dataset_id: int,
+    model_id: str | None = None,
+):
+    """
+    Calculate monitoring metrics and persist this execution
+    as a historical monitoring snapshot.
+
+    The existing GET endpoint remains read-only.
+    """
+
+    # Reuse the existing calculation so PSI, thresholds,
+    # feature selection, and response structure stay consistent.
+    monitoring_result = get_model_monitoring(
+        dataset_id=dataset_id,
+        model_id=model_id,
+    )
+
+    summary = monitoring_result.get("summary", {})
+    model = monitoring_result.get("model", {})
+
+    db = SessionLocal()
+
+    try:
+        monitoring_run = MonitoringRun(
+            dataset_id=dataset_id,
+            model_id=model.get("model_id"),
+            model_name=model.get("model_name"),
+            target_column=model.get("target_column"),
+            overall_drift_score=_safe_float(
+                summary.get("overall_drift_score")
+            ),
+            max_feature_drift=_safe_float(
+                summary.get("maximum_feature_drift")
+            ),
+            features_checked=int(
+                summary.get("features_checked") or 0
+            ),
+            drifted_features=int(
+                summary.get("high_drift_features") or 0
+            ) + int(
+                summary.get("moderate_drift_features") or 0
+            ),
+            results=monitoring_result,
+        )
+
+        db.add(monitoring_run)
+        db.commit()
+        db.refresh(monitoring_run)
+
+        response = dict(monitoring_result)
+        response["monitoring_run"] = {
+            "id": monitoring_run.id,
+            "created_at": (
+                monitoring_run.created_at.isoformat()
+                if monitoring_run.created_at
+                else None
+            ),
+            "saved": True,
+        }
+
+        return response
+
+    except Exception:
+        db.rollback()
+        raise
+
+    finally:
+        db.close()
+
+
+@router.get("/{dataset_id}/ml/monitoring/history")
+def get_model_monitoring_history(
+    dataset_id: int,
+    model_id: str | None = None,
+):
+    """
+    Return saved monitoring runs for a dataset.
+
+    Trend is calculated against the previous saved run
+    for the same model:
+      - improving: drift score decreased
+      - worsening: drift score increased
+      - stable: change is within the stability tolerance
+      - first_run: no earlier run exists for that model
+    """
+
+    db = SessionLocal()
+
+    try:
+        dataset = (
+            db.query(Dataset)
+            .filter(Dataset.id == dataset_id)
+            .first()
+        )
+
+        if not dataset:
+            raise HTTPException(
+                status_code=404,
+                detail="Dataset not found.",
+            )
+
+        runs_query = (
+            db.query(MonitoringRun)
+            .filter(MonitoringRun.dataset_id == dataset_id)
+        )
+
+        if model_id:
+            runs_query = runs_query.filter(
+                MonitoringRun.model_id == model_id
+            )
+
+        # Read in chronological order to calculate each trend.
+        chronological_runs = (
+            runs_query
+            .order_by(
+                MonitoringRun.created_at.asc(),
+                MonitoringRun.id.asc(),
+            )
+            .all()
+        )
+
+        previous_by_model: dict[str | None, float] = {}
+        history_by_id: dict[int, dict[str, Any]] = {}
+
+        # A small tolerance avoids treating insignificant
+        # rounding-level changes as meaningful drift movement.
+        stability_tolerance = 0.005
+
+        for run in chronological_runs:
+            previous_score = previous_by_model.get(run.model_id)
+            current_score = run.overall_drift_score
+
+            if previous_score is None or current_score is None:
+                trend = "first_run"
+                drift_change = None
+            else:
+                drift_change = round(
+                    float(current_score - previous_score),
+                    4,
+                )
+
+                if drift_change < -stability_tolerance:
+                    trend = "improving"
+                elif drift_change > stability_tolerance:
+                    trend = "worsening"
+                else:
+                    trend = "stable"
+
+            history_by_id[run.id] = {
+                "id": run.id,
+                "dataset_id": run.dataset_id,
+                "model_id": run.model_id,
+                "model_name": run.model_name,
+                "target_column": run.target_column,
+                "overall_drift_score": run.overall_drift_score,
+                "max_feature_drift": run.max_feature_drift,
+                "features_checked": run.features_checked,
+                "drifted_features": run.drifted_features,
+                "drift_change": drift_change,
+                "trend": trend,
+                "created_at": (
+                    run.created_at.isoformat()
+                    if run.created_at
+                    else None
+                ),
+            }
+
+            if current_score is not None:
+                previous_by_model[run.model_id] = float(current_score)
+
+        # Present newest monitoring run first.
+        history = [
+            history_by_id[run.id]
+            for run in reversed(chronological_runs)
+        ]
+
+        return {
+            "dataset_id": dataset_id,
+            "dataset_name": dataset.name,
+            "total_runs": len(history),
+            "stability_tolerance": stability_tolerance,
+            "runs": history,
+        }
+
+    finally:
+        db.close()
+
+
+@router.get(
+    "/{dataset_id}/ml/monitoring/history/{run_id}"
+)
+def get_model_monitoring_history_detail(
+    dataset_id: int,
+    run_id: int,
+):
+    """
+    Return the complete saved result for one historical
+    monitoring run, along with its comparison to the
+    previous run for the same model.
+    """
+
+    db = SessionLocal()
+
+    try:
+        dataset = (
+            db.query(Dataset)
+            .filter(Dataset.id == dataset_id)
+            .first()
+        )
+
+        if not dataset:
+            raise HTTPException(
+                status_code=404,
+                detail="Dataset not found.",
+            )
+
+        monitoring_run = (
+            db.query(MonitoringRun)
+            .filter(
+                MonitoringRun.id == run_id,
+                MonitoringRun.dataset_id == dataset_id,
+            )
+            .first()
+        )
+
+        if not monitoring_run:
+            raise HTTPException(
+                status_code=404,
+                detail="Monitoring history run not found.",
+            )
+
+        previous_run_query = (
+            db.query(MonitoringRun)
+            .filter(
+                MonitoringRun.dataset_id == dataset_id,
+                MonitoringRun.model_id == monitoring_run.model_id,
+                MonitoringRun.created_at < monitoring_run.created_at,
+            )
+        )
+
+        previous_run = (
+            previous_run_query
+            .order_by(
+                MonitoringRun.created_at.desc(),
+                MonitoringRun.id.desc(),
+            )
+            .first()
+        )
+
+        current_score = monitoring_run.overall_drift_score
+        previous_score = (
+            previous_run.overall_drift_score
+            if previous_run
+            else None
+        )
+
+        stability_tolerance = 0.005
+
+        if current_score is None or previous_score is None:
+            trend = "first_run"
+            drift_change = None
+        else:
+            drift_change = round(
+                float(current_score - previous_score),
+                4,
+            )
+
+            if drift_change < -stability_tolerance:
+                trend = "improving"
+            elif drift_change > stability_tolerance:
+                trend = "worsening"
+            else:
+                trend = "stable"
+
+        return {
+            "id": monitoring_run.id,
+            "dataset_id": monitoring_run.dataset_id,
+            "dataset_name": dataset.name,
+            "model_id": monitoring_run.model_id,
+            "model_name": monitoring_run.model_name,
+            "target_column": monitoring_run.target_column,
+            "overall_drift_score": monitoring_run.overall_drift_score,
+            "max_feature_drift": monitoring_run.max_feature_drift,
+            "features_checked": monitoring_run.features_checked,
+            "drifted_features": monitoring_run.drifted_features,
+            "created_at": (
+                monitoring_run.created_at.isoformat()
+                if monitoring_run.created_at
+                else None
+            ),
+            "comparison": {
+                "previous_run_id": (
+                    previous_run.id if previous_run else None
+                ),
+                "previous_drift_score": previous_score,
+                "drift_change": drift_change,
+                "trend": trend,
+                "stability_tolerance": stability_tolerance,
+            },
+            "results": monitoring_run.results or {},
         }
 
     finally:

@@ -15,6 +15,7 @@ import {
   TrendingUp,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { getAuthHeaders } from "@/lib/auth";
 import styles from "./report.module.css";
 
 const API_BASE =
@@ -129,6 +130,7 @@ export default function ReportPage() {
         const response = await fetch(
           `${API_BASE}/datasets/${id}/report`,
           {
+            headers: getAuthHeaders(),
             cache: "no-store",
           }
         );
@@ -168,14 +170,53 @@ export default function ReportPage() {
 
   const strongestCorrelation = report?.statistics?.strongest_correlation;
 
-  function downloadReport() {
+  async function downloadReport() {
     if (!datasetId) return;
 
-    window.open(
-      `${API_BASE}/datasets/${datasetId}/report/download`,
-      "_blank",
-      "noopener,noreferrer"
-    );
+    try {
+      const response = await fetch(
+        `${API_BASE}/datasets/${datasetId}/report/download`,
+        {
+          method: "GET",
+          headers: getAuthHeaders(),
+          cache: "no-store",
+        }
+      );
+
+      if (!response.ok) {
+        let message = `PDF download failed (${response.status}).`;
+
+        try {
+          const errorData = await response.json();
+          message = errorData?.detail || message;
+        } catch {
+          // The server may return a non-JSON error response.
+        }
+
+        throw new Error(message);
+      }
+
+      const pdfBlob = await response.blob();
+      const contentDisposition = response.headers.get("content-disposition");
+      const encodedFilename = contentDisposition?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+      const plainFilename = contentDisposition?.match(/filename="?([^";]+)"?/i)?.[1];
+      const filename = encodedFilename
+        ? decodeURIComponent(encodedFilename)
+        : plainFilename || `AegisAI_Report_${datasetId}.pdf`;
+
+      const downloadUrl = window.URL.createObjectURL(pdfBlob);
+      const link = document.createElement("a");
+      link.href = downloadUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(downloadUrl);
+    } catch (err) {
+      window.alert(
+        err instanceof Error ? err.message : "Unable to download the PDF report."
+      );
+    }
   }
 
   if (!datasetId || error) {

@@ -1,6 +1,12 @@
 "use client";
 import "./workspace.css";
+import { getAuthHeaders } from "@/lib/auth";
+import ModelLabCard from "./ModelLabCard";
+import { useRouter } from "next/navigation";
+import { logout, getCurrentUser } from "@/lib/auth";
+import DecisionCenterCard from "./DecisionCenterCard";
 import {
+  Activity,
   AlertTriangle,
   ArrowUpRight,
   FileBarChart2,
@@ -133,9 +139,21 @@ function SectionHeader({
 }
 
 export default function WorkspacePage() {
+  const router = useRouter();
+
+const [userName, setUserName] = useState("");
   const [datasetId, setDatasetId] =
     useState<string | null>(null);
-
+useEffect(() => {
+  getCurrentUser()
+    .then((user) => {
+      setUserName(user.name);
+    })
+    .catch(() => {
+      logout();
+      router.replace("/login");
+    });
+}, [router]);
   const [data, setData] = useState<DatasetData>({
     profile: null,
     summary: null,
@@ -176,30 +194,50 @@ export default function WorkspacePage() {
       try {
         setLoading(true);
         setError("");
+      const authHeaders = getAuthHeaders();
 
-        const [
-          profileResponse,
-          summaryResponse,
-          qualityResponse,
-          edaResponse,
-          anomalyResponse,
-        ] = await Promise.all([
-          fetch(
-            `${API_BASE}/datasets/${datasetId}/profile`
-          ),
-          fetch(
-            `${API_BASE}/datasets/${datasetId}/analytics/summary`
-          ),
-          fetch(
-            `${API_BASE}/datasets/${datasetId}/quality`
-          ),
-          fetch(
-            `${API_BASE}/datasets/${datasetId}/eda`
-          ),
-          fetch(
-            `${API_BASE}/datasets/${datasetId}/anomalies`
-          ),
-        ]);
+      const [
+        profileResponse,
+        summaryResponse,
+        qualityResponse,
+        edaResponse,
+        anomalyResponse,
+      ] = await Promise.all([
+        fetch(
+          `${API_BASE}/datasets/${datasetId}/profile`,
+          {
+            headers: authHeaders,
+          }
+        ),
+
+        fetch(
+          `${API_BASE}/datasets/${datasetId}/analytics/summary`,
+          {
+            headers: authHeaders,
+          }
+        ),
+
+        fetch(
+          `${API_BASE}/datasets/${datasetId}/quality`,
+          {
+            headers: authHeaders,
+          }
+        ),
+
+        fetch(
+          `${API_BASE}/datasets/${datasetId}/eda`,
+          {
+            headers: authHeaders,
+          }
+        ),
+
+        fetch(
+          `${API_BASE}/datasets/${datasetId}/anomalies`,
+          {
+            headers: authHeaders,
+          }
+        ),
+      ]);
 
         const responses = [
           profileResponse,
@@ -383,10 +421,24 @@ export default function WorkspacePage() {
           </div>
         </div>
 
-        <div className="workspace-status">
-          <span className="workspace-status-dot" />
-          ANALYSIS ONLINE
-        </div>
+   <div className="workspace-status">
+  <span className="workspace-status-dot" />
+  ANALYSIS ONLINE
+</div>
+
+<div className="workspace-user-actions">
+  <span>{userName || "Account"}</span>
+
+  <button
+    type="button"
+    onClick={() => {
+      logout();
+      router.replace("/login");
+    }}
+  >
+    Logout
+  </button>
+</div>
       </header>
 
       {/* HERO */}
@@ -1070,6 +1122,177 @@ export default function WorkspacePage() {
               </a>
             </div>
           </section>
+          {/* DECISION CENTER */}
+{/* MODEL LAB */}
+
+<section className="workspace-section workspace-clean-section">
+  <div className="workspace-clean-card">
+    <div className="workspace-clean-symbol">
+      <Database size={30} />
+    </div>
+
+    <div className="workspace-clean-copy">
+      <div className="workspace-eyebrow">
+        11 / MACHINE LEARNING
+      </div>
+
+      <h2>
+        Train the models.
+        <br />
+        <span>Understand the predictions.</span>
+      </h2>
+
+      <p>
+        Train multiple machine-learning models, compare
+        their performance, inspect feature importance
+        and understand predictions using SHAP.
+      </p>
+
+      <div className="workspace-clean-points">
+        <span>Model training</span>
+        <span>Performance comparison</span>
+        <span>Feature importance</span>
+        <span>SHAP explainability</span>
+      </div>
+    </div>
+
+    <a
+      className="workspace-clean-button"
+      href={`/workspace/ml?id=${datasetId}`}
+    >
+      Open Model Lab
+      <ArrowUpRight size={19} />
+    </a>
+  </div>
+</section>
+
+{/* MODEL PERFORMANCE */}
+
+<section className="workspace-section workspace-clean-section">
+  <div className="workspace-clean-card">
+    <div className="workspace-clean-symbol">
+      <BarChart3 size={30} />
+    </div>
+
+    <div className="workspace-clean-copy">
+      <div className="workspace-eyebrow">
+        12 / MODEL INTELLIGENCE
+      </div>
+
+      <h2>
+        Evaluate your models.
+        <br />
+        <span>Understand their errors.</span>
+      </h2>
+
+      <p>
+        Inspect model accuracy, actual versus predicted values,
+        residuals, error distribution and high-error predictions
+        for your currently selected dataset.
+      </p>
+
+      <div className="workspace-clean-points">
+        <span>Model evaluation</span>
+        <span>MAE, RMSE and R²</span>
+        <span>Error analysis</span>
+        <span>Outlier predictions</span>
+      </div>
+    </div>
+
+    <a
+      className="workspace-clean-button"
+      href={`/workspace/model-performance?id=${datasetId}`}
+    >
+      Open Model Performance
+      <ArrowUpRight size={19} />
+    </a>
+  </div>
+</section>
+
+{/* MODEL COMPARISON */}
+<section className="workspace-section workspace-clean-section">
+  <div className="workspace-clean-card">
+    <div className="workspace-clean-symbol">
+      <Layers3 size={30} />
+    </div>
+
+    <div className="workspace-clean-copy">
+      <div className="workspace-eyebrow">
+        12 / MODEL INTELLIGENCE
+      </div>
+
+      <h2>
+        Compare your models.
+        <br />
+        <span>Choose with evidence.</span>
+      </h2>
+
+      <p>
+        Compare saved training experiments side by side, review their
+        performance metrics and identify the model that best fits your task.
+      </p>
+
+      <div className="workspace-clean-points">
+        <span>Model performance</span>
+        <span>MAE and RMSE</span>
+        <span>R² comparison</span>
+        <span>Experiment history</span>
+      </div>
+    </div>
+
+    <a
+      className="workspace-clean-button"
+      href={`/workspace/model-compare?id=${datasetId}`}
+    >
+      Open Model Compare
+      <ArrowUpRight size={19} />
+    </a>
+  </div>
+</section>
+
+{/* MODEL MONITORING */}
+<section className="workspace-section workspace-clean-section">
+  <div className="workspace-clean-card">
+    <div className="workspace-clean-symbol">
+      <Activity size={30} />
+    </div>
+
+    <div className="workspace-clean-copy">
+      <div className="workspace-eyebrow">
+        13 / MODEL OPERATIONS
+      </div>
+
+      <h2>
+        Monitor model health.
+        <br />
+        <span>Stay ahead of drift.</span>
+      </h2>
+
+      <p>
+        Track model performance, inspect monitoring signals and review
+        prediction behaviour over time to identify potential model degradation.
+      </p>
+
+      <div className="workspace-clean-points">
+        <span>Model health</span>
+        <span>Performance tracking</span>
+        <span>Drift signals</span>
+        <span>Prediction monitoring</span>
+      </div>
+    </div>
+
+    <a
+      className="workspace-clean-button"
+      href={`/workspace/model-monitoring?id=${datasetId}`}
+    >
+      Open Model Monitoring
+      <ArrowUpRight size={19} />
+    </a>
+  </div>
+</section>
+
+{/* DECISION CENTER */}
+<DecisionCenterCard datasetId={datasetId} />
         </>
       )}
     </main>

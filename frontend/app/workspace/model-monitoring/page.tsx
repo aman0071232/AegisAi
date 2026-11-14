@@ -6,14 +6,21 @@ import {
   ArrowLeft,
   BarChart3,
   CheckCircle2,
+  ChevronRight,
+  Clock3,
   Database,
   Gauge,
+  History,
+  Minus,
   RefreshCw,
+  Save,
   ShieldCheck,
+  TrendingDown,
   TrendingUp,
   TriangleAlert,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { getAuthHeaders } from "@/lib/auth";
 import styles from "./monitoring.module.css";
 
 const API_BASE =
@@ -40,6 +47,45 @@ type FeatureDrift = {
     count?: number;
     percentage?: number;
   }>;
+};
+
+type MonitoringHistoryItem = {
+  id: number;
+  dataset_id: number;
+  model_id: string | null;
+  model_name: string | null;
+  target_column: string | null;
+  overall_drift_score: number | null;
+  max_feature_drift: number | null;
+  features_checked: number;
+  drifted_features: number;
+  drift_change: number | null;
+  trend: "improving" | "stable" | "worsening" | "first_run";
+  created_at: string | null;
+};
+
+type MonitoringHistoryResponse = {
+  dataset_id: number;
+  dataset_name: string;
+  total_runs: number;
+  stability_tolerance: number;
+  runs: MonitoringHistoryItem[];
+};
+
+type MonitoringHistoryDetail = {
+  id: number;
+  model_name: string | null;
+  overall_drift_score: number | null;
+  max_feature_drift: number | null;
+  created_at: string | null;
+  comparison: {
+    previous_run_id: number | null;
+    previous_drift_score: number | null;
+    drift_change: number | null;
+    trend: "improving" | "stable" | "worsening" | "first_run";
+    stability_tolerance: number;
+  };
+  results: MonitoringResponse;
 };
 
 type MonitoringResponse = {
@@ -85,6 +131,11 @@ type MonitoringResponse = {
   features: FeatureDrift[];
   top_drift_features: FeatureDrift[];
   notes: string[];
+  monitoring_run?: {
+    id: number;
+    created_at: string | null;
+    saved: boolean;
+  };
 };
 
 function formatNumber(value: number, digits = 3) {
@@ -153,6 +204,12 @@ export default function ModelMonitoringPage() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
+  const [history, setHistory] = useState<MonitoringHistoryResponse | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [savingRun, setSavingRun] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  const [selectedRun, setSelectedRun] = useState<MonitoringHistoryDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -181,6 +238,7 @@ export default function ModelMonitoringPage() {
         `${API_BASE}/datasets/${id}/ml/monitoring`,
         {
           cache: "no-store",
+          headers: getAuthHeaders(),
         }
       );
 
@@ -219,6 +277,117 @@ export default function ModelMonitoringPage() {
       loadMonitoring(datasetId);
     }
   }, [datasetId]);
+
+  async function loadMonitoringHistory(id: number) {
+    try {
+      setHistoryLoading(true);
+      setHistoryError("");
+
+      const response = await fetch(
+        `${API_BASE}/datasets/${id}/ml/monitoring/history`,
+        {
+          cache: "no-store",
+          headers: getAuthHeaders(),
+        }
+      );
+
+      if (!response.ok) {
+        const payload = await response.json().catch(() => null);
+        throw new Error(
+          payload?.detail || "Unable to load monitoring history."
+        );
+      }
+
+      const payload: MonitoringHistoryResponse = await response.json();
+      setHistory(payload);
+    } catch (err) {
+      setHistoryError(
+        err instanceof Error
+          ? err.message
+          : "Unable to load monitoring history."
+      );
+    } finally {
+      setHistoryLoading(false);
+    }
+  }
+
+  async function saveMonitoringRun() {
+    if (!data) return;
+
+    try {
+      setSavingRun(true);
+      setHistoryError("");
+
+      const response = await fetch(
+        `${API_BASE}/datasets/${data.dataset_id}/ml/monitoring/run?model_id=${encodeURIComponent(data.model.model_id)}`,
+        {
+          method: "POST",
+          cache: "no-store",
+          headers: getAuthHeaders(),
+        }
+      );
+
+      if (!response.ok) {
+        const payload = await response.json().catch(() => null);
+        throw new Error(
+          payload?.detail || "Unable to save monitoring run."
+        );
+      }
+
+      const payload: MonitoringResponse = await response.json();
+      setData(payload);
+      await loadMonitoringHistory(data.dataset_id);
+    } catch (err) {
+      setHistoryError(
+        err instanceof Error
+          ? err.message
+          : "Unable to save monitoring run."
+      );
+    } finally {
+      setSavingRun(false);
+    }
+  }
+
+  async function openHistoricalRun(runId: number) {
+    if (!datasetId) return;
+
+    try {
+      setDetailLoading(true);
+      setHistoryError("");
+
+      const response = await fetch(
+        `${API_BASE}/datasets/${datasetId}/ml/monitoring/history/${runId}`,
+        {
+          cache: "no-store",
+          headers: getAuthHeaders(),
+        }
+      );
+
+      if (!response.ok) {
+        const payload = await response.json().catch(() => null);
+        throw new Error(
+          payload?.detail || "Unable to load this monitoring run."
+        );
+      }
+
+      const payload: MonitoringHistoryDetail = await response.json();
+      setSelectedRun(payload);
+    } catch (err) {
+      setHistoryError(
+        err instanceof Error
+          ? err.message
+          : "Unable to load this monitoring run."
+      );
+    } finally {
+      setDetailLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (datasetId !== null && data) {
+      loadMonitoringHistory(datasetId);
+    }
+  }, [datasetId, data]);
 
   const sortedFeatures = useMemo(() => {
     if (!data?.features) return [];
@@ -798,6 +967,243 @@ export default function ModelMonitoringPage() {
               ))}
             </div>
           </article>
+        </section>
+
+        <section className={styles.historyPanel}>
+          <div className={styles.historyHeader}>
+            <div className={styles.panelHeading}>
+              <div>
+                <span className={styles.sectionEyebrow}>
+                  MONITORING RECORDS
+                </span>
+                <h2>Monitoring history</h2>
+                <p className={styles.historySubtitle}>
+                  Save this evaluation and compare drift against earlier runs
+                  of the same model.
+                </p>
+              </div>
+              <History size={21} />
+            </div>
+
+            <button
+              className={styles.saveRunButton}
+              onClick={saveMonitoringRun}
+              disabled={savingRun}
+            >
+              {savingRun ? (
+                <RefreshCw size={16} className={styles.spin} />
+              ) : (
+                <Save size={16} />
+              )}
+              {savingRun ? "Saving run..." : "Run & save monitoring"}
+            </button>
+          </div>
+
+          {historyError && (
+            <div className={styles.historyError} role="alert">
+              {historyError}
+            </div>
+          )}
+
+          {historyLoading ? (
+            <div className={styles.historyEmpty}>
+              <RefreshCw size={17} className={styles.spin} />
+              Loading monitoring history...
+            </div>
+          ) : history?.runs.length ? (
+            <div className={styles.historyList}>
+              {history.runs.map((run) => {
+                const TrendIcon =
+                  run.trend === "improving"
+                    ? TrendingDown
+                    : run.trend === "worsening"
+                    ? TrendingUp
+                    : run.trend === "stable"
+                    ? Minus
+                    : Clock3;
+
+                return (
+                  <button
+                    type="button"
+                    className={`${styles.historyRow} ${
+                      selectedRun?.id === run.id ? styles.historyRowActive : ""
+                    }`}
+                    key={run.id}
+                    onClick={() => openHistoricalRun(run.id)}
+                  >
+                    <span className={styles.historyRunIcon}>
+                      <Clock3 size={17} />
+                    </span>
+
+                    <span className={styles.historyRunMain}>
+                      <strong>Run #{run.id}</strong>
+                      <small>{formatDate(run.created_at || "")}</small>
+                    </span>
+
+                    <span className={styles.historyMetric}>
+                      <small>Overall drift</small>
+                      <strong>
+                        {run.overall_drift_score === null
+                          ? "—"
+                          : formatNumber(run.overall_drift_score, 4)}
+                      </strong>
+                    </span>
+
+                    <span className={styles.historyMetric}>
+                      <small>Max feature drift</small>
+                      <strong>
+                        {run.max_feature_drift === null
+                          ? "—"
+                          : formatNumber(run.max_feature_drift, 4)}
+                      </strong>
+                    </span>
+
+                    <span className={`${styles.trendBadge} ${styles[`trend${run.trend}`]}`}>
+                      <TrendIcon size={14} />
+                      {run.trend === "first_run"
+                        ? "First run"
+                        : run.trend}
+                    </span>
+
+                    <ChevronRight size={17} className={styles.historyChevron} />
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div className={styles.historyEmpty}>
+              <History size={19} />
+              <div>
+                <strong>No saved monitoring runs yet</strong>
+                <span>
+                  Select “Run & save monitoring” to create your first historical
+                  snapshot.
+                </span>
+              </div>
+            </div>
+          )}
+
+          {detailLoading && (
+            <div className={styles.historyDetailLoading}>
+              <RefreshCw size={16} className={styles.spin} />
+              Loading selected run...
+            </div>
+          )}
+
+          {selectedRun && (
+            <div className={styles.historyDetail}>
+              <div className={styles.historyDetailHeader}>
+                <div>
+                  <span className={styles.sectionEyebrow}>
+                    HISTORICAL INSPECTION
+                  </span>
+                  <h3>Run #{selectedRun.id}</h3>
+                  <p>{formatDate(selectedRun.created_at || "")}</p>
+                </div>
+                <button
+                  type="button"
+                  className={styles.closeDetailButton}
+                  onClick={() => setSelectedRun(null)}
+                >
+                  Close
+                </button>
+              </div>
+
+              <div className={styles.historyDetailMetrics}>
+                <div>
+                  <span>Overall drift</span>
+                  <strong>
+                    {selectedRun.overall_drift_score === null
+                      ? "—"
+                      : formatNumber(selectedRun.overall_drift_score, 4)}
+                  </strong>
+                </div>
+                <div>
+                  <span>Maximum feature drift</span>
+                  <strong>
+                    {selectedRun.max_feature_drift === null
+                      ? "—"
+                      : formatNumber(selectedRun.max_feature_drift, 4)}
+                  </strong>
+                </div>
+                <div>
+                  <span>Previous run score</span>
+                  <strong>
+                    {selectedRun.comparison.previous_drift_score === null
+                      ? "—"
+                      : formatNumber(
+                          selectedRun.comparison.previous_drift_score,
+                          4
+                        )}
+                  </strong>
+                </div>
+                <div>
+                  <span>Drift change</span>
+                  <strong>
+                    {selectedRun.comparison.drift_change === null
+                      ? "—"
+                      : `${selectedRun.comparison.drift_change > 0 ? "+" : ""}${formatNumber(
+                          selectedRun.comparison.drift_change,
+                          4
+                        )}`}
+                  </strong>
+                </div>
+              </div>
+
+              <div className={styles.historyDetailFooter}>
+                <span>
+                  Trend: <strong>{selectedRun.comparison.trend.replace("_", " ")}</strong>
+                </span>
+                <span>
+                  {selectedRun.results.features?.length || 0} feature results stored
+                </span>
+              </div>
+
+              {selectedRun.results.features?.length ? (
+                <div className={styles.tableWrap}>
+                  <table className={styles.table}>
+                    <thead>
+                      <tr>
+                        <th>Historical feature</th>
+                        <th>Type</th>
+                        <th>Drift score</th>
+                        <th>Severity</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {[...selectedRun.results.features]
+                        .sort((a, b) => b.drift_score - a.drift_score)
+                        .map((feature) => (
+                          <tr key={feature.feature}>
+                            <td>{feature.feature}</td>
+                            <td>{feature.type}</td>
+                            <td>
+                              <strong className={styles.score}>
+                                {formatNumber(feature.drift_score, 4)}
+                              </strong>
+                            </td>
+                            <td>
+                              <span
+                                className={`${styles.severityBadge} ${severityClass(
+                                  feature.severity,
+                                  styles
+                                )}`}
+                              >
+                                {severityLabel(feature.severity)}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <p className={styles.historyDetailEmpty}>
+                  No feature-level results were stored for this run.
+                </p>
+              )}
+            </div>
+          )}
         </section>
 
         <footer className={styles.footer}>
