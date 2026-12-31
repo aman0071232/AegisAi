@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import os
+import logging
+import math
+from time import perf_counter
 import re
 import uuid
 from typing import Any
@@ -29,17 +32,33 @@ from sklearn.metrics import (
 from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from threadpoolctl import threadpool_limits
 
+
+logger = logging.getLogger("uvicorn.error")
+
+# Resource-conscious defaults for laptops and small cloud instances.
+MAX_CATEGORIES = 32
+MAX_TARGET_CLASSES = 50
+MAX_ENCODED_CELLS = 12_000_000
+TREE_COUNT = 100
+TREE_MAX_DEPTH = 14
+TREE_MAX_LEAVES = 256
+TRAINING_THREADS = min(2, os.cpu_count() or 1)
+DATE_SAMPLE_SIZE = 128
+DATE_SHAPE = re.compile(
+    r"^\s*(?:[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2}"
+    r"|[0-9]{1,2}[-/.][0-9]{1,2}[-/.][0-9]{2,4}"
+    r"|[0-9]{1,2}[ -][A-Za-z]{3,9}[ ,-]+[0-9]{2,4}"
+    r"|[A-Za-z]{3,9}[ -][0-9]{1,2}[ ,-]+[0-9]{2,4})",
+    re.IGNORECASE,
+)
 
 MODEL_DIR = os.path.join(
     os.path.dirname(os.path.dirname(__file__)),
     "models",
 )
 
-os.makedirs(
-    MODEL_DIR,
-    exist_ok=True,
-)
 
 
 # ============================================================
@@ -47,31 +66,11 @@ os.makedirs(
 # ============================================================
 
 
-def load_dataset(
-    file_path: str,
-) -> pd.DataFrame:
-    """
-    Load a CSV or Excel dataset.
-    """
-    if not os.path.exists(file_path):
-        raise FileNotFoundError(
-            f"Dataset file not found: {file_path}"
-        )
+def load_dataset(file_path: str) -> pd.DataFrame:
+    """Read local or Neon-hosted datasets through the common loader."""
+    from app.profiler import load_dataset as read_dataset
 
-    extension = os.path.splitext(
-        file_path
-    )[1].lower()
-
-    if extension == ".csv":
-        return pd.read_csv(file_path)
-
-    if extension in {".xlsx", ".xls"}:
-        return pd.read_excel(file_path)
-
-    raise ValueError(
-        "Unsupported dataset format. "
-        "Only CSV and Excel files are supported."
-    )
+    return read_dataset(file_path)
 
 
 # ============================================================
@@ -177,57 +176,34 @@ def is_identifier_like_column(
     )
 
 
-def is_date_like_column(
-    series: pd.Series,
-) -> bool:
-    """
-    Detect date/time columns using both the column name
-    and the actual values.
-    """
-    name = _normalized_name(
-        str(series.name)
-    )
-
-    date_name_tokens = {
-        "date",
-        "time",
-        "timestamp",
-        "datetime",
-    }
-
-    if any(
-        token in name.split("_")
-        for token in date_name_tokens
-    ):
+def is_date_like_column(series: pd.Series) -> bool:
+    """Check a small representative sample; never parse all text columns."""
+    if pd.api.types.is_datetime64_any_dtype(series):
         return True
-
-    if pd.api.types.is_datetime64_any_dtype(
-        series
-    ):
-        return True
-
-    clean = series.dropna()
-
-    if len(clean) < 5:
+    if pd.api.types.is_numeric_dtype(series):
         return False
 
-    if pd.api.types.is_numeric_dtype(clean):
+    nonmissing = series.dropna()
+    if len(nonmissing) < 5:
+        return False
+
+    sample = (
+        nonmissing.sample(n=DATE_SAMPLE_SIZE, random_state=42)
+        if len(nonmissing) > DATE_SAMPLE_SIZE
+        else nonmissing
+    )
+    strings = sample.astype(str).str.strip()
+    # Avoid passing product names, regions, codes, or arbitrary text to dateutil.
+    shaped = strings.str.match(DATE_SHAPE, na=False)
+    if float(shaped.mean()) < 0.8:
         return False
 
     try:
         parsed = pd.to_datetime(
-            clean,
-            errors="coerce",
+            strings[shaped], format="mixed", errors="coerce", utc=True
         )
-
-        valid_ratio = (
-            parsed.notna().sum()
-            / len(clean)
-        )
-
-        return valid_ratio >= 0.8
-
-    except Exception:
+        return float(parsed.notna().sum()) / len(strings) >= 0.8
+    except (ValueError, TypeError, OverflowError):
         return False
 
 
@@ -721,7 +697,9 @@ def build_preprocessor(
             (
                 "encoder",
                 OneHotEncoder(
-                    handle_unknown="ignore",
+                    handle_unknown="infrequent_if_exist",
+                    max_categories=MAX_CATEGORIES,
+                    min_frequency=2,
                     sparse_output=False,
                 ),
             ),
@@ -773,18 +751,24 @@ def get_models(
     if problem_type == "classification":
         return {
             "Logistic Regression": LogisticRegression(
-                max_iter=2000,
+                max_iter=500,
                 random_state=42,
             ),
             "Random Forest": RandomForestClassifier(
-                n_estimators=200,
+                n_estimators=TREE_COUNT,
+                max_depth=TREE_MAX_DEPTH,
+                max_leaf_nodes=TREE_MAX_LEAVES,
+                min_samples_leaf=2,
                 random_state=42,
-                n_jobs=-1,
+                n_jobs=TRAINING_THREADS,
             ),
             "Extra Trees": ExtraTreesClassifier(
-                n_estimators=200,
+                n_estimators=TREE_COUNT,
+                max_depth=TREE_MAX_DEPTH,
+                max_leaf_nodes=TREE_MAX_LEAVES,
+                min_samples_leaf=2,
                 random_state=42,
-                n_jobs=-1,
+                n_jobs=TRAINING_THREADS,
             ),
         }
 
@@ -792,14 +776,22 @@ def get_models(
         return {
             "Ridge Regression": Ridge(),
             "Random Forest": RandomForestRegressor(
-                n_estimators=200,
+                max_features=0.5,
+                n_estimators=TREE_COUNT,
+                max_depth=TREE_MAX_DEPTH,
+                max_leaf_nodes=TREE_MAX_LEAVES,
+                min_samples_leaf=2,
                 random_state=42,
-                n_jobs=-1,
+                n_jobs=TRAINING_THREADS,
             ),
             "Extra Trees": ExtraTreesRegressor(
-                n_estimators=200,
+                max_features=0.5,
+                n_estimators=TREE_COUNT,
+                max_depth=TREE_MAX_DEPTH,
+                max_leaf_nodes=TREE_MAX_LEAVES,
+                min_samples_leaf=2,
                 random_state=42,
-                n_jobs=-1,
+                n_jobs=TRAINING_THREADS,
             ),
         }
 
@@ -1060,6 +1052,8 @@ def train_models(
     file_path: str,
     target_column: str,
     test_size: float = 0.2,
+    *,
+    output_dir: str | None = None,
 ) -> dict[str, Any]:
     """
     Train and compare multiple ML models.
@@ -1077,9 +1071,15 @@ def train_models(
             "test_size must be between 0.1 and 0.4."
         )
 
-    df = load_dataset(
-        file_path
-    )
+    start_time = perf_counter()
+    df = load_dataset(file_path)
+    logger.info("[ML engine] Loaded %s rows, %s columns; auditing features",
+                len(df), len(df.columns))
+
+    if target_column not in df.columns:
+        raise ValueError(f"Target column '{target_column}' does not exist.")
+    if is_identifier_like_column(df[target_column]) or is_date_like_column(df[target_column]):
+        raise ValueError("Select a meaningful numeric or categorical target rather than an identifier or date.")
 
     if len(df) < 20:
         raise ValueError(
@@ -1118,7 +1118,16 @@ def train_models(
         )
 
     if problem_type == "classification":
-        if y.nunique() < 2:
+        class_count = int(y.nunique())
+        if class_count > MAX_TARGET_CLASSES:
+            raise ValueError(
+                f"The selected target has {class_count} classes; choose a target with "
+                f"at most {MAX_TARGET_CLASSES} classes, or clean numeric values before regression."
+            )
+        test_rows = math.ceil(len(y) * test_size)
+        if min(test_rows, len(y) - test_rows) < class_count:
+            raise ValueError("The selected test split is too small for the number of target classes.")
+        if class_count < 2:
             raise ValueError(
                 "Classification requires at least two target classes."
             )
@@ -1143,13 +1152,35 @@ def train_models(
         test_size,
     )
 
-    models = get_models(
-        problem_type
+    # A conservative bound for the dense preprocessing matrix. It avoids
+    # memory exhaustion without silently dropping training rows.
+    estimated_features = len(numeric_columns) + sum(
+        max(1, min(MAX_CATEGORIES, int(X_train[column].nunique(dropna=True))))
+        for column in categorical_columns
     )
+    if len(X) * estimated_features > MAX_ENCODED_CELLS:
+        raise ValueError(
+            "This dataset is too large or wide for the current training memory limit. "
+            "Remove unnecessary columns or use a smaller dataset."
+        )
+    logger.info("[ML engine] Prepared %s training rows, %s test rows, up to %s encoded features in %.2fs",
+                len(X_train), len(X_test), estimated_features, perf_counter() - start_time)
+    feature_audit["training_profile"] = {
+        "max_categories_per_feature": MAX_CATEGORIES,
+        "tree_count": TREE_COUNT,
+        "tree_max_depth": TREE_MAX_DEPTH,
+        "tree_max_leaf_nodes": TREE_MAX_LEAVES,
+        "threads": TRAINING_THREADS,
+    }
+    models = get_models(problem_type)
 
     results = []
+    artifact_dir = output_dir if output_dir is not None else MODEL_DIR
+    os.makedirs(artifact_dir, exist_ok=True)
 
-    for model_name, estimator in models.items():
+    for model_index, (model_name, estimator) in enumerate(models.items(), 1):
+        model_start = perf_counter()
+        logger.info("[ML engine] Training model %s/%s: %s", model_index, len(models), model_name)
         preprocessor = build_preprocessor(
             numeric_columns,
             categorical_columns,
@@ -1168,23 +1199,16 @@ def train_models(
             ]
         )
 
-        pipeline.fit(
-            X_train,
-            y_train,
-        )
-
-        if problem_type == "classification":
-            metrics = _classification_metrics(
-                pipeline,
-                X_test,
-                y_test,
-            )
-        else:
-            metrics = _regression_metrics(
-                pipeline,
-                X_test,
-                y_test,
-            )
+        # BLAS and tree workers are bounded; retain the identical held-out
+        # validation split for all three algorithms.
+        with threadpool_limits(limits=TRAINING_THREADS):
+            pipeline.fit(X_train, y_train)
+            logger.info("[ML engine] %s fitted in %.2fs; evaluating",
+                        model_name, perf_counter() - model_start)
+            if problem_type == "classification":
+                metrics = _classification_metrics(pipeline, X_test, y_test)
+            else:
+                metrics = _regression_metrics(pipeline, X_test, y_test)
 
         feature_importance = (
             _get_feature_importance(
@@ -1197,14 +1221,14 @@ def train_models(
         )
 
         model_path = os.path.join(
-            MODEL_DIR,
+            artifact_dir,
             f"{model_id}.joblib",
         )
 
-        joblib.dump(
-            pipeline,
-            model_path,
-        )
+        joblib.dump(pipeline, model_path, compress=3)
+        logger.info("[ML engine] %s complete in %.2fs; artifact %.2f MiB",
+                    model_name, perf_counter() - model_start,
+                    os.path.getsize(model_path) / (1024 * 1024))
 
         results.append(
             {
@@ -1284,45 +1308,23 @@ def train_models(
 
 def load_model(
     model_id: str,
+    model_path: str | None = None,
+    *,
+    user_id: int | None = None,
+    dataset_id: int | None = None,
 ) -> Pipeline:
-    """
-    Load a previously trained model.
-    """
-    safe_model_id = os.path.basename(
-        model_id
-    )
+    """Load the server-trained model from cloud storage or a legacy file."""
+    from app.model_storage import local_model_path
 
-    if safe_model_id.endswith(
-        ".joblib"
-    ):
-        filename = safe_model_id
-    else:
-        filename = (
-            f"{safe_model_id}.joblib"
-        )
+    with local_model_path(
+        model_id,
+        model_path,
+        user_id=user_id,
+        dataset_id=dataset_id,
+    ) as path:
+        model = joblib.load(path)
 
-    model_path = os.path.join(
-        MODEL_DIR,
-        filename,
-    )
-
-    if not os.path.exists(
-        model_path
-    ):
-        raise FileNotFoundError(
-            "Saved model was not found."
-        )
-
-    model = joblib.load(
-        model_path
-    )
-
-    if not isinstance(
-        model,
-        Pipeline,
-    ):
-        raise ValueError(
-            "Saved model is not a valid sklearn Pipeline."
-        )
+    if not isinstance(model, Pipeline):
+        raise ValueError("Saved model is not a valid sklearn Pipeline.")
 
     return model

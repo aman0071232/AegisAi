@@ -1,21 +1,34 @@
 from __future__ import annotations
 
+import logging
+from time import perf_counter
 from pathlib import Path
+from contextlib import ExitStack
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pandas as pd
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
-from app.models import Dataset, ModelRun
+from app.models import Dataset, ModelRun, User
+from app.auth import get_current_user
+from app.dataset_storage import local_dataset_path
+from app.model_storage import (
+    save_trained_model, discard_trained_model, model_object_key,
+)
 from app.ml_engine import (
     load_dataset,
     load_model,
     train_models,
+    is_identifier_like_column,
+    is_date_like_column,
 )
 from app.shap_engine import explain_dataframe, explain_model
+
+logger = logging.getLogger("uvicorn.error")
 
 router = APIRouter(
     prefix="/datasets",
@@ -48,10 +61,11 @@ class MLPredictRequest(BaseModel):
 def get_dataset_or_404(
     db: Session,
     dataset_id: int,
+    user_id: int,
 ) -> Dataset:
     dataset = (
         db.query(Dataset)
-        .filter(Dataset.id == dataset_id)
+        .filter(Dataset.id == dataset_id, Dataset.user_id == user_id)
         .first()
     )
 
@@ -62,6 +76,18 @@ def get_dataset_or_404(
         )
 
     return dataset
+
+
+def ensure_model_belongs_to_dataset(db: Session, dataset_id: int, model_id: str) -> ModelRun:
+    run = db.query(ModelRun).filter(
+        ModelRun.dataset_id == dataset_id,
+        ModelRun.model_id == model_id,
+    ).first()
+    if run is None:
+        raise HTTPException(
+            status_code=404, detail="Trained model not found for this dataset."
+        )
+    return run
 
 
 def normalize_prediction(
@@ -293,9 +319,34 @@ def build_prediction_dataframe(
     )
 
 
+def _scenario_default(series: pd.Series, kind: str) -> str | None:
+    """Use observed values only. An even-size sample uses its lower middle value."""
+    values = series.dropna()
+    if values.empty:
+        return None
+    if kind == "numeric":
+        if pd.api.types.is_bool_dtype(values):
+            return str(int(values.value_counts().index[0]))
+        if pd.api.types.is_complex_dtype(values):
+            return None
+        values = values[values.abs() < float("inf")]
+        if values.empty:
+            return None
+        return str(values.quantile(0.5, interpolation="lower"))
+    if kind == "date" or is_date_like_column(values):
+        dates = pd.to_datetime(values, format="mixed", errors="coerce", utc=True).dropna()
+        if dates.empty:
+            return None
+        return dates.quantile(0.5, interpolation="lower").date().isoformat()
+    labels = values.astype(str)
+    labels = labels[labels.str.strip().ne("")]
+    return str(labels.value_counts().index[0]) if not labels.empty else None
+
+
 @router.get("/{dataset_id}/ml/info")
 def get_ml_info(
     dataset_id: int,
+    current_user: User = Depends(get_current_user),
 ):
     """
     Return information required by the ML Model Lab:
@@ -308,16 +359,17 @@ def get_ml_info(
     """
 
     db = SessionLocal()
+    stack = ExitStack()
 
     try:
-        dataset = get_dataset_or_404(
-            db,
-            dataset_id,
+        dataset = get_dataset_or_404(db, dataset_id, current_user.id)
+        source_path = stack.enter_context(
+            local_dataset_path(dataset.file_path, current_user.id)
         )
 
         try:
             df = load_dataset(
-                dataset.file_path,
+                source_path,
             )
 
         except Exception as error:
@@ -357,6 +409,7 @@ def get_ml_info(
                 {
                     "name": str(column),
                     "type": data_type,
+                    "default_value": _scenario_default(series, data_type),
                     "rows": int(
                         len(df)
                     ),
@@ -398,9 +451,13 @@ def get_ml_info(
         target_candidates = []
 
         for item in columns:
-            unique_count = item[
-                "unique_values"
-            ]
+            unique_count = item["unique_values"]
+            series = df[item["name"]]
+            if is_identifier_like_column(series) or is_date_like_column(series):
+                continue
+            if unique_count <= 20 and unique_count >= 2:
+                if int(series.value_counts(dropna=True).min()) < 2:
+                    continue
 
             if (
                 item["type"]
@@ -471,133 +528,192 @@ def get_ml_info(
         }
 
     finally:
-        db.close()
+        try:
+            stack.close()
+        finally:
+            db.close()
+
+
+def _discard_unregistered_training_artifacts(
+    user_id: int,
+    dataset_id: int,
+    uploaded_models: list[tuple[str, str]],
+) -> None:
+    """Do not delete a cloud object if a database commit may have succeeded.
+
+    A fresh session verifies the registration outcome before cleanup. If the
+    database cannot be queried, retain the private artifacts for reconciliation.
+    """
+    if not uploaded_models:
+        return
+    try:
+        with SessionLocal() as check_db:
+            registered = {
+                row[0] for row in check_db.query(ModelRun.model_id)
+                .filter(ModelRun.model_id.in_([mid for mid, _ in uploaded_models]))
+                .all()
+            }
+    except Exception:
+        logger.exception(
+            "[ML %s] Could not confirm registration; retaining candidate artifacts",
+            dataset_id,
+        )
+        return
+
+    for model_id, key in uploaded_models:
+        if model_id in registered:
+            continue
+        try:
+            discard_trained_model(key, user_id, dataset_id, model_id)
+        except Exception:
+            logger.exception("[ML %s] Artifact cleanup failed for %s", dataset_id, model_id)
 
 
 @router.post("/{dataset_id}/ml/train")
 def train_ml_models(
     dataset_id: int,
     request: MLTrainRequest,
+    current_user: User = Depends(get_current_user),
 ):
-    """
-    Train and compare multiple ML models for the
-    selected target column.
-    """
-
-    db = SessionLocal()
+    """Use separate, short DB sessions around long training and storage work."""
+    user_id = current_user.id
+    uploaded_models: list[tuple[str, str]] = []
+    committed = False
+    started = perf_counter()
 
     try:
-        dataset = get_dataset_or_404(
-            db,
-            dataset_id,
-        )
+        # Only read scalar metadata, then release the connection before doing
+        # any cloud file I/O or CPU-intensive training.
+        with SessionLocal() as read_db:
+            dataset = get_dataset_or_404(read_db, dataset_id, user_id)
+            dataset_name = dataset.name
+            dataset_path = dataset.file_path
 
+        logger.info("[ML %s] Downloading dataset; target=%s; no open training DB transaction",
+                    dataset_id, request.target_column)
+
+        with local_dataset_path(dataset_path, user_id) as source_path:
+            with TemporaryDirectory(prefix="aegisai_training_") as artifact_dir:
+                logger.info("[ML %s] Dataset ready; training models", dataset_id)
+                try:
+                    result = train_models(
+                        file_path=source_path,
+                        target_column=request.target_column,
+                        test_size=request.test_size,
+                        output_dir=artifact_dir,
+                    )
+                except HTTPException:
+                    raise
+                except ValueError as error:
+                    raise HTTPException(status_code=400, detail=str(error)) from error
+                except FileNotFoundError as error:
+                    raise HTTPException(status_code=404, detail=str(error)) from error
+                except Exception as error:
+                    logger.exception("[ML %s] Training failed", dataset_id)
+                    raise HTTPException(
+                        status_code=500, detail="Model training failed. Check the backend logs."
+                    ) from error
+
+                records = []
+                for trained_model in result.get("models", []):
+                    model_id = str(trained_model.get("model_id", "")).strip()
+                    if not model_id:
+                        raise RuntimeError("Training returned an invalid model identifier.")
+
+                    local_path = Path(artifact_dir) / f"{model_id}.joblib"
+                    expected_key = model_object_key(user_id, dataset_id, model_id)
+                    # Track the candidate key before upload: the object may
+                    # exist even if a network error interrupts the response.
+                    uploaded_models.append((model_id, expected_key))
+                    logger.info("[ML %s] Uploading %s (%.2f MiB)",
+                                dataset_id, trained_model["model_name"],
+                                local_path.stat().st_size / (1024 * 1024))
+                    upload_start = perf_counter()
+                    cloud_key = save_trained_model(
+                        local_path, user_id, dataset_id, model_id
+                    )
+                    if cloud_key != expected_key:
+                        raise RuntimeError("Unexpected model storage key.")
+                    trained_model["model_path"] = cloud_key
+                    logger.info("[ML %s] Model upload completed in %.2fs",
+                                dataset_id, perf_counter() - upload_start)
+
+                    records.append({
+                        "dataset_id": dataset_id,
+                        "model_id": model_id,
+                        "model_name": str(trained_model.get("model_name", model_id)),
+                        "problem_type": str(result.get("problem_type", "unknown")),
+                        "target_column": str(result.get("target_column", request.target_column)),
+                        "metrics": trained_model.get("metrics", {}),
+                        "feature_importance": trained_model.get("feature_importance", []),
+                        "feature_audit": result.get("feature_audit", {}),
+                        "model_path": cloud_key,
+                        "training_rows": int(result.get("training_rows", 0)),
+                        "testing_rows": int(result.get("testing_rows", 0)),
+                    })
+
+                best_model = result.get("best_model")
+                if isinstance(best_model, dict):
+                    for model_id, cloud_key in uploaded_models:
+                        if best_model.get("model_id") == model_id:
+                            best_model["model_path"] = cloud_key
+                            break
+
+        if not records:
+            raise HTTPException(status_code=500, detail="Training returned no models.")
+
+        # All fitting, serialization, and uploads have finished. Open a fresh
+        # transaction for the short metadata write and re-check ownership.
+        logger.info("[ML %s] Saving %s model records in a fresh DB transaction",
+                    dataset_id, len(records))
         try:
-            result = train_models(
-                file_path=dataset.file_path,
-                target_column=request.target_column,
-                test_size=request.test_size,
-            )
+            with SessionLocal() as write_db:
+                latest_dataset = (
+                    write_db.query(Dataset)
+                    .filter(Dataset.id == dataset_id, Dataset.user_id == user_id)
+                    .with_for_update()
+                    .first()
+                )
+                if latest_dataset is None or latest_dataset.file_path != dataset_path:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Dataset was deleted or changed during training. Train again on an available dataset.",
+                    )
+                dataset_name = latest_dataset.name
+                write_db.add_all([ModelRun(**record) for record in records])
+                write_db.commit()
+                committed = True
 
-        except ValueError as error:
-            raise HTTPException(
-                status_code=400,
-                detail=str(error),
-            ) from error
-
-        except FileNotFoundError as error:
-            raise HTTPException(
-                status_code=404,
-                detail=str(error),
-            ) from error
-
+        except HTTPException:
+            raise
         except Exception as error:
+            logger.exception("[ML %s] Could not confirm model registration", dataset_id)
             raise HTTPException(
-                status_code=500,
-                detail=(
-                    "Model training failed: "
-                    f"{str(error)}"
-                ),
+                status_code=503,
+                detail="Could not confirm model registration. Check model history before retrying.",
             ) from error
 
-        # --------------------------------------------------
-        # Persist every trained model in PostgreSQL.
-        # The actual sklearn pipeline remains in backend/models.
-        # --------------------------------------------------
-
-        model_records = []
-
-        for trained_model in result.get("models", []):
-            model_id = str(trained_model.get("model_id", "")).strip()
-
-            if not model_id:
-                continue
-
-            model_path = (
-                Path(__file__).resolve().parent.parent
-                / "models"
-                / f"{model_id}.joblib"
-            )
-
-            record = ModelRun(
-                dataset_id=dataset_id,
-                model_id=model_id,
-                model_name=str(
-                    trained_model.get("model_name", model_id)
-                ),
-                problem_type=str(
-                    result.get("problem_type", "unknown")
-                ),
-                target_column=str(
-                    result.get("target_column", request.target_column)
-                ),
-                metrics=trained_model.get("metrics", {}),
-                feature_importance=trained_model.get(
-                    "feature_importance", []
-                ),
-                feature_audit=result.get(
-                    "feature_audit", {}
-                ),
-                model_path=str(model_path),
-                training_rows=int(
-                    result.get("training_rows", 0)
-                ),
-                testing_rows=int(
-                    result.get("testing_rows", 0)
-                ),
-            )
-
-            db.add(record)
-            model_records.append(model_id)
-
-        try:
-            db.commit()
-        except Exception as error:
-            db.rollback()
-            raise HTTPException(
-                status_code=500,
-                detail=(
-                    "Models were trained successfully, but "
-                    "training history could not be saved: "
-                    f"{str(error)}"
-                ),
-            ) from error
-
+        logger.info("[ML %s] Completed in %.2fs; %s models registered",
+                    dataset_id, perf_counter() - started, len(records))
         return {
             "dataset_id": dataset_id,
-            "dataset_name": dataset.name,
+            "dataset_name": dataset_name,
             "status": "completed",
-            "history_saved": len(model_records),
+            "history_saved": len(records),
             **result,
         }
 
     finally:
-        db.close()
+        if not committed:
+            _discard_unregistered_training_artifacts(
+                user_id, dataset_id, uploaded_models
+            )
 
 
 @router.get("/{dataset_id}/ml/history")
 def get_model_history(
     dataset_id: int,
+    current_user: User = Depends(get_current_user),
 ):
     """
     Return model-training history stored in PostgreSQL for a dataset.
@@ -609,10 +725,7 @@ def get_model_history(
     db = SessionLocal()
 
     try:
-        dataset = get_dataset_or_404(
-            db,
-            dataset_id,
-        )
+        dataset = get_dataset_or_404(db, dataset_id, current_user.id)
 
         runs = (
             db.query(ModelRun)
@@ -656,6 +769,7 @@ def get_model_history(
 def predict_with_model(
     dataset_id: int,
     request: MLPredictRequest,
+    current_user: User = Depends(get_current_user),
 ):
     """
     Generate a prediction using an already-trained model.
@@ -679,16 +793,17 @@ def predict_with_model(
     """
 
     db = SessionLocal()
+    stack = ExitStack()
 
     try:
-        dataset = get_dataset_or_404(
-            db,
-            dataset_id,
+        dataset = get_dataset_or_404(db, dataset_id, current_user.id)
+        source_path = stack.enter_context(
+            local_dataset_path(dataset.file_path, current_user.id)
         )
 
         try:
             original_df = load_dataset(
-                dataset.file_path,
+                source_path,
             )
 
         except Exception as error:
@@ -706,10 +821,18 @@ def predict_with_model(
                 ),
             )
 
+        model_run = ensure_model_belongs_to_dataset(db, dataset_id, request.model_id)
+
         try:
             model = load_model(
                 request.model_id,
+                model_run.model_path,
+                user_id=current_user.id,
+                dataset_id=dataset_id,
             )
+
+        except HTTPException:
+            raise
 
         except FileNotFoundError as error:
             raise HTTPException(
@@ -971,7 +1094,10 @@ def predict_with_model(
         }
 
     finally:
-        db.close()
+        try:
+            stack.close()
+        finally:
+            db.close()
 
 
 # --------------------------------------------------
@@ -982,6 +1108,7 @@ def predict_with_model(
 def predict_with_explanation(
     dataset_id: int,
     request: MLPredictRequest,
+    current_user: User = Depends(get_current_user),
 ):
     """
     Generate a What-If prediction together with a SHAP explanation.
@@ -1000,11 +1127,12 @@ def predict_with_explanation(
     """
 
     db = SessionLocal()
+    stack = ExitStack()
 
     try:
-        dataset = get_dataset_or_404(
-            db,
-            dataset_id,
+        dataset = get_dataset_or_404(db, dataset_id, current_user.id)
+        source_path = stack.enter_context(
+            local_dataset_path(dataset.file_path, current_user.id)
         )
 
         if not request.features:
@@ -1019,7 +1147,7 @@ def predict_with_explanation(
 
         try:
             original_df = load_dataset(
-                dataset.file_path,
+                source_path,
             )
 
         except Exception as error:
@@ -1032,10 +1160,18 @@ def predict_with_explanation(
         # Load the trained model.
         # --------------------------------------------------
 
+        model_run = ensure_model_belongs_to_dataset(db, dataset_id, request.model_id)
+
         try:
             model = load_model(
                 request.model_id,
+                model_run.model_path,
+                user_id=current_user.id,
+                dataset_id=dataset_id,
             )
+
+        except HTTPException:
+            raise
 
         except FileNotFoundError as error:
             raise HTTPException(
@@ -1202,24 +1338,8 @@ def predict_with_explanation(
         )
 
         # --------------------------------------------------
-        # Locate the saved pipeline so the SHAP engine can
-        # load the exact same trained model.
+        # Reuse the authorized, already loaded pipeline for SHAP.
         # --------------------------------------------------
-
-        model_path = (
-            Path(__file__).resolve().parent.parent
-            / "models"
-            / f"{request.model_id}.joblib"
-        )
-
-        if not model_path.exists():
-            raise HTTPException(
-                status_code=404,
-                detail=(
-                    "Saved model file was not found: "
-                    f"{request.model_id}.joblib"
-                ),
-            )
 
         # --------------------------------------------------
         # Generate SHAP explanation for the What-If row.
@@ -1227,10 +1347,11 @@ def predict_with_explanation(
 
         try:
             explanation = explain_dataframe(
-                model_path=str(model_path),
+                model_path=model_run.model_path,
                 input_df=input_df,
                 background_df=original_df,
                 top_n=10,
+                model_pipeline=model,
             )
 
         except ValueError as error:
@@ -1269,7 +1390,10 @@ def predict_with_explanation(
         }
 
     finally:
-        db.close()
+        try:
+            stack.close()
+        finally:
+            db.close()
 
 # --------------------------------------------------
 # Individual Dataset Row SHAP Explanation
@@ -1281,12 +1405,17 @@ def explain_dataset_row(
     model_id: str,
     row_index: int = 0,
     top_n: int = 10,
+    current_user: User = Depends(get_current_user),
 ):
     """Generate a SHAP explanation for one original dataset row."""
     db = SessionLocal()
+    stack = ExitStack()
 
     try:
-        dataset = get_dataset_or_404(db, dataset_id)
+        dataset = get_dataset_or_404(db, dataset_id, current_user.id)
+        source_path = stack.enter_context(
+            local_dataset_path(dataset.file_path, current_user.id)
+        )
 
         if row_index < 0:
             raise HTTPException(
@@ -1317,12 +1446,21 @@ def explain_dataset_row(
             )
 
         try:
+            model = load_model(
+                model_id,
+                model_run.model_path,
+                user_id=current_user.id,
+                dataset_id=dataset_id,
+            )
             explanation = explain_model(
-                file_path=dataset.file_path,
+                file_path=source_path,
                 model_id=model_id,
                 row_index=row_index,
                 top_n=max(1, min(top_n, 50)),
+                model_pipeline=model,
             )
+        except HTTPException:
+            raise
         except FileNotFoundError as error:
             raise HTTPException(
                 status_code=404,
@@ -1352,4 +1490,7 @@ def explain_dataset_row(
         }
 
     finally:
-        db.close()
+        try:
+            stack.close()
+        finally:
+            db.close()

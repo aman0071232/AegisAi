@@ -25,22 +25,9 @@ MAX_PREVIEW_ROWS = 12
 
 
 def _load_dataframe(file_path: str) -> pd.DataFrame:
-    path = Path(file_path)
+    from app.profiler import load_dataset
 
-    if not path.exists():
-        raise FileNotFoundError(f"Dataset file not found: {file_path}")
-
-    suffix = path.suffix.lower()
-
-    if suffix == ".csv":
-        return pd.read_csv(path)
-
-    if suffix in {".xlsx", ".xls"}:
-        return pd.read_excel(path)
-
-    raise ValueError(
-        "Only CSV and Excel files are supported."
-    )
+    return load_dataset(file_path)
 
 
 def _save_dataframe(df: pd.DataFrame, file_path: str) -> None:

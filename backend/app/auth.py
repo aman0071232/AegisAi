@@ -159,6 +159,11 @@ def get_current_user(
     if not user or not user.is_active:
         raise unauthorized
 
+    # Release the login lookup's read transaction immediately. Leaving it
+    # open for a long ML/AI request can trigger Neon's idle transaction timeout.
+    # Detach first so rollback does not expire the scalar user fields.
+    db.expunge(user)
+    db.rollback()
     return user
 
 

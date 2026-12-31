@@ -2,12 +2,10 @@ import os
 import math
 import pandas as pd
 
+from app.storage import get_file_stream
+
 
 def clean_for_json(value):
-    """
-    Convert pandas/numpy values into JSON-safe Python values.
-    NaN and infinite values become None.
-    """
     if value is None:
         return None
 
@@ -19,18 +17,33 @@ def clean_for_json(value):
 
 
 def load_dataset(file_path: str) -> pd.DataFrame:
+
     extension = os.path.splitext(file_path)[1].lower()
 
-    if extension == ".csv":
-        return pd.read_csv(file_path)
+    # New datasets stored in Neon Object Storage
+    if file_path.startswith("users/"):
+        source = get_file_stream(file_path)
 
-    if extension == ".xlsx":
-        return pd.read_excel(file_path)
+    # Existing datasets stored locally
+    else:
+        if not os.path.isfile(file_path):
+            raise FileNotFoundError(
+                f"Dataset file not found: {file_path}"
+            )
+
+        source = file_path
+
+    if extension == ".csv":
+        return pd.read_csv(source)
+
+    if extension in {".xlsx", ".xls"}:
+        return pd.read_excel(source)
 
     raise ValueError("Unsupported file format")
 
 
 def profile_dataset(file_path: str) -> dict:
+
     df = load_dataset(file_path)
 
     columns = []
@@ -48,6 +61,7 @@ def profile_dataset(file_path: str) -> dict:
     numeric_df = df.select_dtypes(include="number")
 
     if not numeric_df.empty:
+
         raw_summary = (
             numeric_df
             .describe()

@@ -348,6 +348,8 @@ def explain_dataframe(
     input_df: pd.DataFrame,
     background_df: pd.DataFrame | None = None,
     top_n: int = 10,
+    *,
+    model_pipeline: Any | None = None,
 ) -> dict[str, Any]:
     """
     Explain an arbitrary What-If dataframe using SHAP.
@@ -361,14 +363,11 @@ def explain_dataframe(
     only as a fallback. The AegisAI API supplies the real
     dataset background.
     """
-    model_file = Path(model_path)
-
-    if not model_file.exists():
-        raise FileNotFoundError(
-            f"Model file not found: {model_file}"
-        )
-
-    model_pipeline = joblib.load(model_file)
+    if model_pipeline is None:
+        model_file = Path(model_path)
+        if not model_file.is_file():
+            raise FileNotFoundError("Saved model file was not found.")
+        model_pipeline = joblib.load(model_file)
 
     if not hasattr(
         model_pipeline,
@@ -503,6 +502,8 @@ def explain_model(
     model_id: str,
     row_index: int | None = None,
     top_n: int = 10,
+    *,
+    model_pipeline: Any | None = None,
 ) -> dict[str, Any]:
     """
     Explain a row from the original uploaded dataset.
@@ -554,6 +555,7 @@ def explain_model(
         input_df=dataframe.iloc[[row_index]],
         background_df=dataframe,
         top_n=top_n,
+        model_pipeline=model_pipeline,
     )
 
     result["row_index"] = row_index

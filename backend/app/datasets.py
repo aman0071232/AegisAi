@@ -1,9 +1,12 @@
 from pathlib import Path
+from contextlib import ExitStack
+from tempfile import TemporaryDirectory
+import re
 import json
 from uuid import uuid4
 
 from fastapi import APIRouter, UploadFile, File, HTTPException, Depends
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 import numpy as np
 import pandas as pd
@@ -27,6 +30,15 @@ from app.analytics import (
 from app.agent.graph import agent
 from app.cleaning import preview_cleaning, apply_cleaning
 from app.report import generate_dataset_report, REPORT_DIR
+from app.dataset_storage import (
+    DATASET_TYPES,
+    MAX_DATASET_BYTES,
+    local_dataset_path,
+    is_cloud_key,
+    read_cloud_dataset,
+    save_cloud_dataset,
+    discard_cloud_dataset,
+)
 
 
 router = APIRouter(
@@ -35,8 +47,7 @@ router = APIRouter(
 )
 
 
-UPLOAD_DIR = Path("uploads")
-UPLOAD_DIR.mkdir(exist_ok=True)
+UPLOAD_DIR = Path("uploads")  # Legacy files only; new uploads live in cloud storage.
 
 CONVERSATION_DIR = Path("conversations")
 CONVERSATION_DIR.mkdir(exist_ok=True)
@@ -667,54 +678,65 @@ def generate_local_analyst_answer(
     )
 
 
-@router.post("/upload")
-async def upload_dataset(file: UploadFile = File(...), current_user: User = Depends(get_current_user)):
 
-    allowed_extensions = {
-        ".csv",
-        ".xlsx",
-        ".xls"
-    }
-
-    extension = Path(file.filename).suffix.lower()
-
-    if extension not in allowed_extensions:
-
-        raise HTTPException(
-            status_code=400,
-            detail="Only CSV and Excel files are supported."
-        )
-
-    stored_filename = f"{uuid4().hex}{extension}"
-    file_path = UPLOAD_DIR / stored_filename
-
-    content = await file.read()
-
-    with open(file_path, "wb") as buffer:
-        buffer.write(content)
-
-    db = SessionLocal()
-
+def _register_cloud_dataset(db, *, name: str, filename: str, content: bytes, user_id: int):
+    """Register the new cloud object in PostgreSQL; clean up on DB failure."""
+    cloud_key = save_cloud_dataset(content, filename, user_id)
     try:
-
         dataset = Dataset(
-            name=Path(file.filename).stem,
-            file_name=file.filename,
-            file_path=str(file_path),
-            user_id=current_user.id,
+            name=name,
+            file_name=filename,
+            file_path=cloud_key,
+            user_id=user_id,
         )
-
         db.add(dataset)
-        db.commit()
-        db.refresh(dataset)
-
-        return {
+        db.flush()
+        payload = {
             "id": dataset.id,
             "name": dataset.name,
             "file_name": dataset.file_name,
-            "file_path": dataset.file_path
+            "file_path": dataset.file_path,
         }
+        db.commit()
+    except Exception as error:
+        db.rollback()
+        discard_cloud_dataset(cloud_key, user_id)
+        raise HTTPException(
+            status_code=500,
+            detail="Could not save dataset metadata. Please try again.",
+        ) from error
+    return payload
 
+
+@router.post("/upload")
+def upload_dataset(
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+):
+    filename = Path((file.filename or "").replace("\\", "/")).name
+    extension = Path(filename).suffix.lower()
+    if extension not in DATASET_TYPES or not Path(filename).stem:
+        raise HTTPException(
+            status_code=400, detail="Only CSV and Excel files are supported."
+        )
+    if len(filename) > 255:
+        raise HTTPException(status_code=400, detail="Dataset filename is too long.")
+
+    # Read at most one byte past the limit. No permanent local upload is made.
+    try:
+        content = file.file.read(MAX_DATASET_BYTES + 1)
+    finally:
+        file.file.close()
+
+    db = SessionLocal()
+    try:
+        return _register_cloud_dataset(
+            db,
+            name=Path(filename).stem,
+            filename=filename,
+            content=content,
+            user_id=current_user.id,
+        )
     finally:
         db.close()
 
@@ -723,6 +745,7 @@ async def upload_dataset(file: UploadFile = File(...), current_user: User = Depe
 def get_dataset_profile(dataset_id: int, current_user: User = Depends(get_current_user)):
 
     db = SessionLocal()
+    stack = ExitStack()
 
     try:
 
@@ -738,18 +761,26 @@ def get_dataset_profile(dataset_id: int, current_user: User = Depends(get_curren
                 detail="Dataset not found"
             )
 
+        source_path = stack.enter_context(
+            local_dataset_path(dataset.file_path, current_user.id)
+        )
+
         return profile_dataset(
-            dataset.file_path
+            source_path
         )
 
     finally:
-        db.close()
+        try:
+            stack.close()
+        finally:
+            db.close()
 
 
 @router.get("/{dataset_id}/quality")
 def get_dataset_quality(dataset_id: int, current_user: User = Depends(get_current_user)):
 
     db = SessionLocal()
+    stack = ExitStack()
 
     try:
 
@@ -765,20 +796,28 @@ def get_dataset_quality(dataset_id: int, current_user: User = Depends(get_curren
                 detail="Dataset not found"
             )
 
+        source_path = stack.enter_context(
+            local_dataset_path(dataset.file_path, current_user.id)
+        )
+
         df = load_dataset(
-            dataset.file_path
+            source_path
         )
 
         return analyze_data_quality(df)
 
     finally:
-        db.close()
+        try:
+            stack.close()
+        finally:
+            db.close()
 
 
 @router.get("/{dataset_id}/eda")
 def get_dataset_eda(dataset_id: int, current_user: User = Depends(get_current_user)):
 
     db = SessionLocal()
+    stack = ExitStack()
 
     try:
 
@@ -794,18 +833,26 @@ def get_dataset_eda(dataset_id: int, current_user: User = Depends(get_current_us
                 detail="Dataset not found"
             )
 
+        source_path = stack.enter_context(
+            local_dataset_path(dataset.file_path, current_user.id)
+        )
+
         return analyze_eda(
-            dataset.file_path
+            source_path
         )
 
     finally:
-        db.close()
+        try:
+            stack.close()
+        finally:
+            db.close()
 
 
 @router.get("/{dataset_id}/anomalies")
 def get_dataset_anomalies(dataset_id: int, current_user: User = Depends(get_current_user)):
 
     db = SessionLocal()
+    stack = ExitStack()
 
     try:
 
@@ -821,12 +868,19 @@ def get_dataset_anomalies(dataset_id: int, current_user: User = Depends(get_curr
                 detail="Dataset not found"
             )
 
+        source_path = stack.enter_context(
+            local_dataset_path(dataset.file_path, current_user.id)
+        )
+
         return detect_anomalies(
-            dataset.file_path
+            source_path
         )
 
     finally:
-        db.close()
+        try:
+            stack.close()
+        finally:
+            db.close()
 
 
 @router.get("/{dataset_id}/anomalies/investigation")
@@ -838,6 +892,7 @@ def get_anomaly_investigation(
 ):
     """Return detailed, verified anomaly investigation evidence."""
     db = SessionLocal()
+    stack = ExitStack()
 
     try:
         dataset = db.query(Dataset).filter(
@@ -851,6 +906,10 @@ def get_anomaly_investigation(
                 detail="Dataset not found"
             )
 
+        source_path = stack.enter_context(
+            local_dataset_path(dataset.file_path, current_user.id)
+        )
+
         limit = max(1, min(int(limit), 200))
         top_drivers = max(1, min(int(top_drivers), 10))
 
@@ -859,7 +918,7 @@ def get_anomaly_investigation(
                 "dataset_id": dataset_id,
                 "dataset_name": dataset.name,
                 **investigate_anomalies(
-                    file_path=dataset.file_path,
+                    file_path=source_path,
                     limit=limit,
                     top_drivers=top_drivers,
                 ),
@@ -871,13 +930,17 @@ def get_anomaly_investigation(
             ) from error
 
     finally:
-        db.close()
+        try:
+            stack.close()
+        finally:
+            db.close()
 
 
 @router.get("/{dataset_id}/intelligence")
 def get_cross_module_intelligence(dataset_id: int, current_user: User = Depends(get_current_user)):
     """Return a grounded cross-module intelligence snapshot."""
     db = SessionLocal()
+    stack = ExitStack()
 
     try:
         dataset = db.query(Dataset).filter(
@@ -888,14 +951,18 @@ def get_cross_module_intelligence(dataset_id: int, current_user: User = Depends(
         if not dataset:
             raise HTTPException(status_code=404, detail="Dataset not found")
 
+        source_path = stack.enter_context(
+            local_dataset_path(dataset.file_path, current_user.id)
+        )
+
         try:
-            profile = profile_dataset(dataset.file_path)
-            df = load_dataset(dataset.file_path)
+            profile = profile_dataset(source_path)
+            df = load_dataset(source_path)
             quality = analyze_data_quality(df)
-            eda = analyze_eda(dataset.file_path)
-            anomalies = detect_anomalies(dataset.file_path)
+            eda = analyze_eda(source_path)
+            anomalies = detect_anomalies(source_path)
             investigation = investigate_anomalies(
-                file_path=dataset.file_path,
+                file_path=source_path,
                 limit=10,
                 top_drivers=5,
             )
@@ -1038,13 +1105,17 @@ def get_cross_module_intelligence(dataset_id: int, current_user: User = Depends(
         }
 
     finally:
-        db.close()
+        try:
+            stack.close()
+        finally:
+            db.close()
 
 
 @router.get("/{dataset_id}/insights")
 def get_dataset_insights(dataset_id: int, current_user: User = Depends(get_current_user)):
 
     db = SessionLocal()
+    stack = ExitStack()
 
     try:
 
@@ -1060,22 +1131,26 @@ def get_dataset_insights(dataset_id: int, current_user: User = Depends(get_curre
                 detail="Dataset not found"
             )
 
+        source_path = stack.enter_context(
+            local_dataset_path(dataset.file_path, current_user.id)
+        )
+
         profile = profile_dataset(
-            dataset.file_path
+            source_path
         )
 
         df = load_dataset(
-            dataset.file_path
+            source_path
         )
 
         quality = analyze_data_quality(df)
 
         eda = analyze_eda(
-            dataset.file_path
+            source_path
         )
 
         anomalies = detect_anomalies(
-            dataset.file_path
+            source_path
         )
 
         try:
@@ -1122,7 +1197,10 @@ def get_dataset_insights(dataset_id: int, current_user: User = Depends(get_curre
         }
 
     finally:
-        db.close()
+        try:
+            stack.close()
+        finally:
+            db.close()
 
 
 @router.post("/{dataset_id}/ask")
@@ -1133,6 +1211,7 @@ def ask_dataset_question(
 ):
 
     db = SessionLocal()
+    stack = ExitStack()
 
     try:
 
@@ -1148,22 +1227,26 @@ def ask_dataset_question(
                 detail="Dataset not found"
             )
 
+        source_path = stack.enter_context(
+            local_dataset_path(dataset.file_path, current_user.id)
+        )
+
         profile = profile_dataset(
-            dataset.file_path
+            source_path
         )
 
         df = load_dataset(
-            dataset.file_path
+            source_path
         )
 
         quality = analyze_data_quality(df)
 
         eda = analyze_eda(
-            dataset.file_path
+            source_path
         )
 
         anomalies = detect_anomalies(
-            dataset.file_path
+            source_path
         )
 
         try:
@@ -1209,13 +1292,17 @@ def ask_dataset_question(
         }
 
     finally:
-        db.close()
+        try:
+            stack.close()
+        finally:
+            db.close()
 
 
 @router.get("/{dataset_id}/analytics/summary")
 def get_dataset_summary(dataset_id: int, current_user: User = Depends(get_current_user)):
 
     db = SessionLocal()
+    stack = ExitStack()
 
     try:
 
@@ -1231,12 +1318,19 @@ def get_dataset_summary(dataset_id: int, current_user: User = Depends(get_curren
                 detail="Dataset not found"
             )
 
+        source_path = stack.enter_context(
+            local_dataset_path(dataset.file_path, current_user.id)
+        )
+
         return dataset_summary(
-            dataset.file_path
+            source_path
         )
 
     finally:
-        db.close()
+        try:
+            stack.close()
+        finally:
+            db.close()
 
 
 @router.get("/{dataset_id}/analytics/column/{column_name}")
@@ -1247,6 +1341,7 @@ def get_column_analysis(
 ):
 
     db = SessionLocal()
+    stack = ExitStack()
 
     try:
 
@@ -1262,8 +1357,12 @@ def get_column_analysis(
                 detail="Dataset not found"
             )
 
+        source_path = stack.enter_context(
+            local_dataset_path(dataset.file_path, current_user.id)
+        )
+
         df = load_dataset(
-            dataset.file_path
+            source_path
         )
 
         try:
@@ -1281,7 +1380,10 @@ def get_column_analysis(
             )
 
     finally:
-        db.close()
+        try:
+            stack.close()
+        finally:
+            db.close()
 
 
 @router.post("/{dataset_id}/analytics/correlation")
@@ -1292,6 +1394,7 @@ def get_correlation(
 ):
 
     db = SessionLocal()
+    stack = ExitStack()
 
     try:
 
@@ -1307,8 +1410,12 @@ def get_correlation(
                 detail="Dataset not found"
             )
 
+        source_path = stack.enter_context(
+            local_dataset_path(dataset.file_path, current_user.id)
+        )
+
         df = load_dataset(
-            dataset.file_path
+            source_path
         )
 
         try:
@@ -1327,7 +1434,10 @@ def get_correlation(
             )
 
     finally:
-        db.close()
+        try:
+            stack.close()
+        finally:
+            db.close()
 
 
 
@@ -1338,6 +1448,7 @@ def preview_dataset_cleaning(
     current_user: User = Depends(get_current_user),
 ):
     db = SessionLocal()
+    stack = ExitStack()
 
     try:
         dataset = db.query(Dataset).filter(
@@ -1351,11 +1462,15 @@ def preview_dataset_cleaning(
                 detail="Dataset not found"
             )
 
+        source_path = stack.enter_context(
+            local_dataset_path(dataset.file_path, current_user.id)
+        )
+
         try:
             return {
                 "dataset_id": dataset_id,
                 **preview_cleaning(
-                    file_path=dataset.file_path,
+                    file_path=source_path,
                     missing_values=request.missing_values,
                     remove_duplicates=request.remove_duplicates,
                     outliers=request.outliers,
@@ -1370,7 +1485,11 @@ def preview_dataset_cleaning(
             ) from error
 
     finally:
-        db.close()
+        try:
+            stack.close()
+        finally:
+            db.close()
+
 
 
 @router.post("/{dataset_id}/clean/apply")
@@ -1380,80 +1499,63 @@ def apply_dataset_cleaning(
     current_user: User = Depends(get_current_user),
 ):
     db = SessionLocal()
-
     try:
         dataset = db.query(Dataset).filter(
             Dataset.id == dataset_id,
-            Dataset.user_id == current_user.id
+            Dataset.user_id == current_user.id,
         ).first()
-
         if not dataset:
-            raise HTTPException(
-                status_code=404,
-                detail="Dataset not found"
-            )
+            raise HTTPException(status_code=404, detail="Dataset not found")
 
         original_path = Path(dataset.file_path)
-
-        # Create a unique cleaned-file name so repeated cleaning runs
-        # never overwrite another dataset's cleaned output.
-        cleaned_name = (
-            f"{original_path.stem}_cleaned_{dataset_id}"
-            f"{original_path.suffix}"
-        )
-
-        output_path = UPLOAD_DIR / cleaned_name
+        # Modern Excel writers cannot save the legacy .xls format.
+        extension = ".xlsx" if original_path.suffix.lower() == ".xls" else original_path.suffix.lower()
+        cleaned_name = f"{original_path.stem}_cleaned_{dataset_id}_{uuid4().hex}{extension}"
 
         try:
-            result = apply_cleaning(
-                file_path=dataset.file_path,
-                output_path=str(output_path),
-                missing_values=request.missing_values,
-                remove_duplicates=request.remove_duplicates,
-                outliers=request.outliers,
-                drop_columns=request.drop_columns,
-            )
+            with local_dataset_path(dataset.file_path, current_user.id) as source_path:
+                with TemporaryDirectory(prefix="aegisai_clean_") as directory:
+                    output_path = Path(directory) / cleaned_name
+                    result = apply_cleaning(
+                        file_path=source_path,
+                        output_path=str(output_path),
+                        missing_values=request.missing_values,
+                        remove_duplicates=request.remove_duplicates,
+                        outliers=request.outliers,
+                        drop_columns=request.drop_columns,
+                    )
+                    with output_path.open("rb") as stream:
+                        content = stream.read(MAX_DATASET_BYTES + 1)
 
-            # Persist the cleaned file as a NEW AegisAI dataset.
-            # The original Dataset row and original file remain untouched.
-            cleaned_dataset = Dataset(
-                name=f"{dataset.name}_cleaned",
-                file_name=output_path.name,
-                file_path=str(output_path),
+            cleaned = _register_cloud_dataset(
+                db,
+                name=f"{dataset.name[:247]}_cleaned",
+                filename=cleaned_name,
+                content=content,
                 user_id=current_user.id,
             )
 
-            db.add(cleaned_dataset)
-            db.commit()
-            db.refresh(cleaned_dataset)
-
             return {
                 "dataset_id": dataset_id,
-                "cleaned_dataset_id": cleaned_dataset.id,
-                "cleaned_dataset_name": cleaned_dataset.name,
+                "cleaned_dataset_id": cleaned["id"],
+                "cleaned_dataset_name": cleaned["name"],
                 "message": (
                     "Cleaning applied successfully. "
                     "The original dataset was not modified. "
                     "A new cleaned dataset was created."
                 ),
                 **result,
+                "output_path": cleaned["file_path"],
                 "download_url": (
-                    f"/datasets/{dataset_id}/clean/download"
-                    f"?file={output_path.name}"
+                    f"/datasets/{dataset_id}/clean/download?file={cleaned_name}"
                 ),
-                "workspace_url": (
-                    f"/workspace?id={cleaned_dataset.id}"
-                ),
+                "workspace_url": f"/workspace?id={cleaned['id']}",
             }
-
         except (ValueError, FileNotFoundError) as error:
-            raise HTTPException(
-                status_code=400,
-                detail=str(error)
-            ) from error
-
+            raise HTTPException(status_code=400, detail=str(error)) from error
     finally:
         db.close()
+
 
 
 @router.get("/{dataset_id}/clean/download")
@@ -1463,51 +1565,55 @@ def download_cleaned_dataset(
     current_user: User = Depends(get_current_user),
 ):
     db = SessionLocal()
-
     try:
         dataset = db.query(Dataset).filter(
             Dataset.id == dataset_id,
-            Dataset.user_id == current_user.id
+            Dataset.user_id == current_user.id,
         ).first()
-
         if not dataset:
-            raise HTTPException(
-                status_code=404,
-                detail="Dataset not found"
-            )
+            raise HTTPException(status_code=404, detail="Dataset not found")
 
         original_path = Path(dataset.file_path)
+        prefix = f"{original_path.stem}_cleaned_{dataset_id}"
+        extension = original_path.suffix.lower()
+        new_extension = ".xlsx" if extension == ".xls" else extension
 
-        expected_name = (
-            f"{original_path.stem}_cleaned_{dataset_id}"
-            f"{original_path.suffix}"
-        )
-
-        if file != expected_name:
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid cleaned dataset file."
+        # A new cleaned result must belong to the requested source dataset,
+        # match the generated filename, and have its own owner-scoped DB row.
+        pattern = re.escape(prefix) + r"_[0-9a-f]{32}" + re.escape(new_extension)
+        if re.fullmatch(pattern, file):
+            cleaned = db.query(Dataset).filter(
+                Dataset.user_id == current_user.id,
+                Dataset.file_name == file,
+            ).order_by(Dataset.id.desc()).first()
+            if not cleaned or not is_cloud_key(cleaned.file_path):
+                raise HTTPException(status_code=404, detail="Cleaned dataset not found.")
+            content = read_cloud_dataset(cleaned.file_path, current_user.id)
+            return Response(
+                content=content,
+                media_type=DATASET_TYPES[new_extension],
+                headers={"Content-Disposition": f'attachment; filename="{file}"'},
             )
 
+        # Keep previously generated local cleaned files usable when present.
+        expected_name = f"{prefix}{extension}"
+        if file != expected_name:
+            raise HTTPException(status_code=400, detail="Invalid cleaned dataset file.")
+        cleaned = db.query(Dataset).filter(
+            Dataset.user_id == current_user.id,
+            Dataset.file_name == expected_name,
+        ).order_by(Dataset.id.desc()).first()
         output_path = UPLOAD_DIR / expected_name
-
-        if not output_path.exists():
+        if not cleaned or not output_path.is_file():
             raise HTTPException(
                 status_code=404,
-                detail="Cleaned dataset not found. Apply cleaning first."
+                detail="Cleaned dataset not found. Apply cleaning first.",
             )
-
         return FileResponse(
             path=output_path,
-            filename=output_path.name,
-            media_type="text/csv"
-            if output_path.suffix.lower() == ".csv"
-            else (
-                "application/vnd.openxmlformats-officedocument."
-                "spreadsheetml.sheet"
-            ),
+            filename=expected_name,
+            media_type=DATASET_TYPES.get(extension, "application/octet-stream"),
         )
-
     finally:
         db.close()
 
@@ -1516,6 +1622,7 @@ def download_cleaned_dataset(
 def get_dataset_report(dataset_id: int, current_user: User = Depends(get_current_user)):
     """Generate a grounded AegisAI data-intelligence report."""
     db = SessionLocal()
+    stack = ExitStack()
 
     try:
         dataset = db.query(Dataset).filter(
@@ -1529,11 +1636,15 @@ def get_dataset_report(dataset_id: int, current_user: User = Depends(get_current
                 detail="Dataset not found"
             )
 
+        source_path = stack.enter_context(
+            local_dataset_path(dataset.file_path, current_user.id)
+        )
+
         try:
             return generate_dataset_report(
                 dataset_id=dataset_id,
                 dataset_name=dataset.name,
-                file_path=dataset.file_path,
+                file_path=source_path,
             )
         except (ValueError, FileNotFoundError, RuntimeError) as error:
             raise HTTPException(
@@ -1542,13 +1653,17 @@ def get_dataset_report(dataset_id: int, current_user: User = Depends(get_current
             ) from error
 
     finally:
-        db.close()
+        try:
+            stack.close()
+        finally:
+            db.close()
 
 
 @router.get("/{dataset_id}/report/download")
 def download_dataset_report(dataset_id: int, current_user: User = Depends(get_current_user)):
     """Download the most recently generated PDF report for a dataset."""
     db = SessionLocal()
+    stack = ExitStack()
 
     try:
         dataset = db.query(Dataset).filter(
@@ -1570,11 +1685,14 @@ def download_dataset_report(dataset_id: int, current_user: User = Depends(get_cu
         report_path = REPORT_DIR / f"{safe_name}_{dataset_id}_report.pdf"
 
         if not report_path.exists():
+            source_path = stack.enter_context(
+                local_dataset_path(dataset.file_path, current_user.id)
+            )
             try:
                 generate_dataset_report(
                     dataset_id=dataset_id,
                     dataset_name=dataset.name,
-                    file_path=dataset.file_path,
+                    file_path=source_path,
                 )
             except (ValueError, FileNotFoundError, RuntimeError) as error:
                 raise HTTPException(
@@ -1589,7 +1707,10 @@ def download_dataset_report(dataset_id: int, current_user: User = Depends(get_cu
         )
 
     finally:
-        db.close()
+        try:
+            stack.close()
+        finally:
+            db.close()
 
 
 @router.post("/{dataset_id}/agent")
@@ -1600,6 +1721,7 @@ def run_agent(
 ):
 
     db = SessionLocal()
+    stack = ExitStack()
 
     try:
 
@@ -1613,6 +1735,10 @@ def run_agent(
                 status_code=404,
                 detail="Dataset not found"
             )
+
+        source_path = stack.enter_context(
+            local_dataset_path(dataset.file_path, current_user.id)
+        )
 
         question = request.question.strip()
 
@@ -1638,7 +1764,7 @@ def run_agent(
 
         initial_state = {
             "dataset_id": dataset_id,
-            "file_path": dataset.file_path,
+            "file_path": source_path,
             "conversation_id": conversation_id,
             "conversation_history": conversation_history,
             "question": question,
@@ -1699,7 +1825,10 @@ def run_agent(
         }
 
     finally:
-        db.close()
+        try:
+            stack.close()
+        finally:
+            db.close()
 
 # ============================================================
 # FORECASTING
@@ -1905,6 +2034,7 @@ def _forecast_validation(
 @router.get("/{dataset_id}/forecast/info")
 def get_forecast_info(dataset_id: int, current_user: User = Depends(get_current_user)):
     db = SessionLocal()
+    stack = ExitStack()
 
     try:
         dataset = (
@@ -1920,7 +2050,11 @@ def get_forecast_info(dataset_id: int, current_user: User = Depends(get_current_
                 detail="Dataset not found",
             )
 
-        df = load_dataset(dataset.file_path)
+        source_path = stack.enter_context(
+            local_dataset_path(dataset.file_path, current_user.id)
+        )
+
+        df = load_dataset(source_path)
 
         date_columns = []
 
@@ -2002,7 +2136,10 @@ def get_forecast_info(dataset_id: int, current_user: User = Depends(get_current_
         }
 
     finally:
-        db.close()
+        try:
+            stack.close()
+        finally:
+            db.close()
 
 
 @router.post("/{dataset_id}/forecast")
@@ -2012,6 +2149,7 @@ def forecast_dataset(
     current_user: User = Depends(get_current_user),
 ):
     db = SessionLocal()
+    stack = ExitStack()
 
     try:
         dataset = (
@@ -2027,8 +2165,12 @@ def forecast_dataset(
                 detail="Dataset not found",
             )
 
+        source_path = stack.enter_context(
+            local_dataset_path(dataset.file_path, current_user.id)
+        )
+
         try:
-            df = load_dataset(dataset.file_path)
+            df = load_dataset(source_path)
 
             series, frequency = _prepare_forecast_series(
                 df=df,
@@ -2149,5 +2291,7 @@ def forecast_dataset(
             ) from error
 
     finally:
-        db.close()
-
+        try:
+            stack.close()
+        finally:
+            db.close()

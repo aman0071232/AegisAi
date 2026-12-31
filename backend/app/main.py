@@ -1,4 +1,3 @@
-
 import os
 
 from dotenv import load_dotenv
@@ -14,6 +13,7 @@ from app.monitoring import router as monitoring_router
 from app.performance import router as performance_router
 from app.database import engine
 from app.datasets import router as dataset_router
+from app.dataset_manager import router as dataset_manager_router
 from app.ml import router as ml_router
 from app.decision import router as decision_router
 from app.gemini import ask_gemini
@@ -98,6 +98,7 @@ app.add_middleware(
 # =========================================================
 
 app.include_router(dataset_router)
+app.include_router(dataset_manager_router)
 app.include_router(ml_router)
 app.include_router(monitoring_router)
 app.include_router(performance_router)

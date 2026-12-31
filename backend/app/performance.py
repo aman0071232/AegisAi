@@ -5,7 +5,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from sklearn.metrics import (
     accuracy_score,
     confusion_matrix,
@@ -21,7 +21,9 @@ from sklearn.model_selection import train_test_split
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
-from app.models import Dataset, ModelRun
+from app.models import Dataset, ModelRun, User
+from app.auth import get_current_user
+from app.dataset_storage import local_dataset_path
 from app.ml_engine import (
     load_dataset,
     load_model,
@@ -44,10 +46,11 @@ router = APIRouter(
 def get_dataset_or_404(
     db: Session,
     dataset_id: int,
+    user_id: int,
 ) -> Dataset:
     dataset = (
         db.query(Dataset)
-        .filter(Dataset.id == dataset_id)
+        .filter(Dataset.id == dataset_id, Dataset.user_id == user_id)
         .first()
     )
 
@@ -624,6 +627,7 @@ def build_confusion_matrix(
 def get_model_performance(
     dataset_id: int,
     model_id: str | None = None,
+    current_user: User = Depends(get_current_user),
 ):
     """
     Evaluate a saved model on the same deterministic held-out
@@ -650,6 +654,7 @@ def get_model_performance(
         dataset = get_dataset_or_404(
             db,
             dataset_id,
+            current_user.id,
         )
 
         # ----------------------------------------------------
@@ -689,9 +694,10 @@ def get_model_performance(
         # ----------------------------------------------------
 
         try:
-            df = load_dataset(
-                dataset.file_path
-            )
+            with local_dataset_path(dataset.file_path, current_user.id) as source_path:
+                df = load_dataset(source_path)
+        except HTTPException:
+            raise
         except Exception as error:
             raise HTTPException(
                 status_code=500,
@@ -824,8 +830,13 @@ def get_model_performance(
 
         try:
             model = load_model(
-                model_run.model_id
+                model_run.model_id,
+                model_run.model_path,
+                user_id=current_user.id,
+                dataset_id=dataset_id,
             )
+        except HTTPException:
+            raise
         except Exception as error:
             raise HTTPException(
                 status_code=404,

@@ -222,6 +222,14 @@ useEffect(() => {
         {userName}
       </span>
 
+      <Link
+        href="/workspace/datasets"
+        className="nav-login whitespace-nowrap inline-flex items-center gap-1.5"
+      >
+        <Database size={14} aria-hidden="true" className="hidden sm:block" />
+        My Datasets
+      </Link>
+
       <button
         className="nav-auth-button"
         onClick={() => {

@@ -427,6 +427,15 @@ useEffect(() => {
 </div>
 
 <div className="workspace-user-actions">
+  <button
+    type="button"
+    onClick={() => router.push("/workspace/datasets")}
+    style={{ display: "inline-flex", alignItems: "center", gap: 8, whiteSpace: "nowrap" }}
+  >
+    <Database size={16} aria-hidden="true" />
+    My Workspace
+  </button>
+
   <span>{userName || "Account"}</span>
 
   <button

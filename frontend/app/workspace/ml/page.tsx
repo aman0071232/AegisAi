@@ -21,7 +21,7 @@ import { useRouter } from "next/navigation";
 import { getAuthHeaders } from "@/lib/auth";
 import styles from "./ml.module.css";
 
-const API_BASE = "http://127.0.0.1:8000";
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
 
 type FeatureAudit = {
   target_column: string;
@@ -51,6 +51,7 @@ type MLInfo = {
   categorical_columns: string[];
   columns_info: Array<{
     name: string;
+    default_value?: string | null;
     dtype?: string;
     type?: string;
     missing: number;
@@ -258,36 +259,6 @@ function formatFeatureName(feature: string) {
   return cleanedFeature
     .replace(/_/g, " ")
     .replace(/\b\w/g, (char) => char.toUpperCase());
-}
-
-function exampleValueForFeature(
-  feature: string,
-  type: string
-) {
-  const normalized = feature.toLowerCase();
-
-  if (type === "date") {
-    return "2026-01-15";
-  }
-
-  if (type === "numeric") {
-    if (normalized.includes("units")) return "10";
-    if (normalized.includes("unit_price")) return "250";
-    if (normalized.includes("discount")) return "0.1";
-    if (normalized === "sales") return "5000";
-    if (normalized === "cost") return "3000";
-    if (normalized.includes("customer_satisfaction")) return "4.5";
-    if (normalized.includes("delivery_days")) return "3";
-    return "0";
-  }
-
-  if (normalized.includes("region")) return "North";
-  if (normalized.includes("category")) return "Electronics";
-  if (normalized.includes("customer_segment")) return "Consumer";
-  if (normalized.includes("sales_channel")) return "Online";
-  if (normalized.includes("high_value_order")) return "Yes";
-
-  return "";
 }
 
 export default function MLModelLab() {
@@ -682,33 +653,12 @@ export default function MLModelLab() {
 
     const usableFeatures = getSimulatorFeatures();
 
-    const defaults: Record<string, string> = {};
-
-    for (const feature of usableFeatures) {
-      const columnInfo =
-        info.columns_info.find(
-          (column) =>
-            column.name === feature
-        );
-
-      const type =
-        result.feature_audit.date_columns.includes(
-          feature
-        )
-          ? "date"
-          : columnInfo?.type ||
-            (info.numeric_columns.includes(
-              feature
-            )
-              ? "numeric"
-              : "categorical");
-
-      defaults[feature] =
-        exampleValueForFeature(
-          feature,
-          type
-        );
-    }
+    const defaults = Object.fromEntries(
+      usableFeatures.map((feature) => {
+        const column = info.columns_info.find((item) => item.name === feature);
+        return [feature, column?.default_value ?? ""];
+      })
+    );
 
     setBaselineValues(defaults);
     setWhatIfValues(defaults);
@@ -946,6 +896,7 @@ export default function MLModelLab() {
       ...baselineValues,
     });
     setSimulationResult(null);
+    setBaselinePrediction(null);
     setSimulationExplanation(null);
     setSimulationError("");
   }
@@ -2336,8 +2287,9 @@ export default function MLModelLab() {
                           opacity: 0.62,
                         }}
                       >
-                        Edit the values you want
-                        AegisAI to simulate.
+                        {info?.columns_info.some((column) => "default_value" in column)
+                          ? "Defaults use middle numbers and dates, and the most common categories. Reset restores them."
+                          : "Dataset defaults unavailable. Check the backend update and reload."}
                       </span>
                     </div>
 
@@ -2401,6 +2353,7 @@ export default function MLModelLab() {
                             </label>
 
                             <input
+                              placeholder="Enter a value"
                               id={`what-if-${feature}`}
                               type={
                                 type ===

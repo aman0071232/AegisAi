@@ -1,17 +1,18 @@
 from __future__ import annotations
 
 import math
-import os
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from sklearn.model_selection import train_test_split
 
 from app.database import SessionLocal
-from app.models import Dataset, ModelRun, MonitoringRun
+from app.models import Dataset, ModelRun, MonitoringRun, User
+from app.auth import get_current_user
+from app.dataset_storage import local_dataset_path
 
 
 router = APIRouter(
@@ -25,24 +26,21 @@ router = APIRouter(
 # ============================================================
 
 
-def _load_dataset(file_path: str) -> pd.DataFrame:
-    if not os.path.exists(file_path):
-        raise FileNotFoundError(
-            f"Dataset file not found: {file_path}"
+def _load_dataset(file_path: str, user_id: int) -> pd.DataFrame:
+    """Read both private cloud datasets and existing local uploads."""
+    with local_dataset_path(file_path, user_id) as path:
+        extension = Path(path).suffix.lower()
+
+        if extension == ".csv":
+            return pd.read_csv(path)
+
+        if extension in {".xlsx", ".xls"}:
+            return pd.read_excel(path)
+
+        raise ValueError(
+            "Unsupported dataset format. "
+            "Only CSV and Excel files are supported."
         )
-
-    extension = Path(file_path).suffix.lower()
-
-    if extension == ".csv":
-        return pd.read_csv(file_path)
-
-    if extension in {".xlsx", ".xls"}:
-        return pd.read_excel(file_path)
-
-    raise ValueError(
-        "Unsupported dataset format. "
-        "Only CSV and Excel files are supported."
-    )
 
 
 def _clean_numeric(series: pd.Series) -> pd.Series:
@@ -550,6 +548,7 @@ def _feature_drift(
 def get_model_monitoring(
     dataset_id: int,
     model_id: str | None = None,
+    current_user: User = Depends(get_current_user),
 ):
     """
     Return grounded model-monitoring and data-drift metrics.
@@ -571,7 +570,8 @@ def get_model_monitoring(
         dataset = (
             db.query(Dataset)
             .filter(
-                Dataset.id == dataset_id
+                Dataset.id == dataset_id,
+                Dataset.user_id == current_user.id,
             )
             .first()
         )
@@ -614,8 +614,12 @@ def get_model_monitoring(
 
         try:
             df = _load_dataset(
-                dataset.file_path
+                dataset.file_path,
+                current_user.id,
             )
+
+        except HTTPException:
+            raise
 
         except Exception as error:
             raise HTTPException(
@@ -926,6 +930,7 @@ def get_model_monitoring(
 def create_model_monitoring_run(
     dataset_id: int,
     model_id: str | None = None,
+    current_user: User = Depends(get_current_user),
 ):
     """
     Calculate monitoring metrics and persist this execution
@@ -939,6 +944,7 @@ def create_model_monitoring_run(
     monitoring_result = get_model_monitoring(
         dataset_id=dataset_id,
         model_id=model_id,
+        current_user=current_user,
     )
 
     summary = monitoring_result.get("summary", {})
@@ -998,6 +1004,7 @@ def create_model_monitoring_run(
 def get_model_monitoring_history(
     dataset_id: int,
     model_id: str | None = None,
+    current_user: User = Depends(get_current_user),
 ):
     """
     Return saved monitoring runs for a dataset.
@@ -1015,7 +1022,10 @@ def get_model_monitoring_history(
     try:
         dataset = (
             db.query(Dataset)
-            .filter(Dataset.id == dataset_id)
+            .filter(
+                Dataset.id == dataset_id,
+                Dataset.user_id == current_user.id,
+            )
             .first()
         )
 
@@ -1118,6 +1128,7 @@ def get_model_monitoring_history(
 def get_model_monitoring_history_detail(
     dataset_id: int,
     run_id: int,
+    current_user: User = Depends(get_current_user),
 ):
     """
     Return the complete saved result for one historical
@@ -1130,7 +1141,10 @@ def get_model_monitoring_history_detail(
     try:
         dataset = (
             db.query(Dataset)
-            .filter(Dataset.id == dataset_id)
+            .filter(
+                Dataset.id == dataset_id,
+                Dataset.user_id == current_user.id,
+            )
             .first()
         )
 

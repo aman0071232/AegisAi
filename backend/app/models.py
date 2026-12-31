@@ -282,3 +282,24 @@ class MonitoringRun(Base):
         nullable=False,
         index=True,
     )
+
+
+# =========================================================
+# PENDING CLOUD STORAGE CLEANUP
+# =========================================================
+
+class StorageCleanup(Base):
+    """Durable record of an object to delete after metadata commits."""
+
+    __tablename__ = "storage_cleanup"
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    # Intentionally no dataset FK: the cleanup must survive dataset deletion.
+    dataset_id = Column(Integer, nullable=False)
+    object_key = Column(String(500), nullable=False, unique=True)
+    created_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
